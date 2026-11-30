@@ -99,8 +99,49 @@ update = dashboard.page_update()
 assert "업데이트 있음" in update
 assert "kasm" in update
 assert "abc1234" in update
+page = dashboard.page_status()
+assert "badge healthy" in page
+assert "#0f1419" in page
+assert "cdn" not in page.lower()
+assert "table class='log'" in dashboard.page_logs({"source": ["access"], "preset": ["1h"]})
+os.environ["ADMIN_REQUESTS"] = os.path.join(sys.argv[2], "requests")
+os.makedirs(os.environ["ADMIN_REQUESTS"], exist_ok=True)
+importlib.reload(dashboard)
+assert dashboard.submit_update("laptop") == "queued"
+text = open(os.path.join(os.environ["ADMIN_REQUESTS"], "update.request"), encoding="utf-8").read()
+assert text.startswith("action=update\n")
+assert "cn=laptop\n" in text
+assert "SECRET" not in text
+assert dashboard.submit_update("laptop") == "pending"
+status = os.path.join(os.environ["ADMIN_DATA"], "update-status.json")
+with open(status, "w", encoding="utf-8") as handle:
+    handle.write('{"state":"running"}\n')
+os.remove(os.path.join(os.environ["ADMIN_REQUESTS"], "update.request"))
+assert dashboard.submit_update("laptop") == "running"
 print("dashboard checks ok")
 PY
+
+export WEBTOP_ADMIN_DIR="$tmp/hostadmin"
+export WEBTOP_ADMIN_SKIP_APPLY=1
+export WEBTOP_HEALTH_LOG="$tmp/host-health.log"
+export WEBTOP_UPDATE_LOG="$tmp/host-update.log"
+mkdir -p "$tmp/hostadmin/requests"
+printf 'action=update\nat=2026-11-30T10:00:00+0900\ncn=laptop\nextra=secret\n' >"$tmp/hostadmin/requests/update.request"
+bash "$ROOT/webtop.sh" admin-requests >/dev/null 2>&1 && fail "invalid request was accepted"
+[[ ! -f "$tmp/hostadmin/requests/update.request" ]] || fail "invalid request was kept"
+grep -q 'secret' "$tmp/host-update.log" && fail "invalid request leaked into the update log"
+printf 'action=update\nat=2026-11-30T10:00:00+0900\ncn=laptop\n' >"$tmp/hostadmin/requests/update.request"
+bash "$ROOT/webtop.sh" admin-requests >/dev/null || fail "valid request was not accepted"
+[[ ! -f "$tmp/hostadmin/requests/update.request" ]] || fail "valid request was left in place"
+python3 - "$tmp/hostadmin/update-status.json" <<'PY' || fail "run status was not success"
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert data["state"] == "success", data
+assert data["cn"] == "laptop"
+assert "secret" not in json.dumps(data)
+PY
+grep -q 'state=success' "$tmp/hostadmin/update-run.log" || fail "run log missed success"
+grep -q 'reason=update ' "$tmp/host-health.log" || fail "health log missed the request"
 
 if [[ "$FAIL" -ne 0 ]]; then
   printf 'admin dashboard regression failed\n' >&2

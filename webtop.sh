@@ -200,6 +200,8 @@ usage() {
   logs rotate           nginx 와 health 로그를 회전하고 nginx 에 reopen
   health                컨테이너 헬스, 재시작, CPU, 메모리, OOM, 디스크
   health-watch          unhealthy 컨테이너를 다시 시작. cron 이 2분마다 실행
+  admin-requests        관리 화면의 업데이트 요청 하나를 실행
+  admin-trigger-install 그 요청을 보는 systemd 경로 유닛 또는 1분 cron
   prune                 우리 이미지 중 쓰지 않는 것만 미리보기 후 삭제
   access                접속 로그 (access-log 와 같음)
   access-log [종류]     access|certadmin|update. 메뉴에서는 따라가기
@@ -1820,7 +1822,7 @@ _webtop_complete() {
   local cur
   cur="\${COMP_WORDS[COMP_CWORD]}"
   if [[ \${COMP_CWORD} -eq 1 ]]; then
-    COMPREPLY=( \$(compgen -W "precheck env ca server client enroll list revoke start stop restart status logs log access access-log geo-status geo-test profile variant filebrowser self-update upgrade update check-update auto-update cron-install cron-remove cron-status install link motd login-check version health health-watch prune" -- "\$cur") )
+    COMPREPLY=( \$(compgen -W "precheck env ca server client enroll list revoke start stop restart status logs log access access-log geo-status geo-test profile variant filebrowser self-update upgrade update check-update auto-update cron-install cron-remove cron-status install link motd login-check version health health-watch prune admin-requests admin-trigger-install" -- "\$cur") )
   fi
 }
 complete -F _webtop_complete ${name}
@@ -3168,6 +3170,13 @@ cmd_after_pull() {
   if [[ "${WEBTOP_LOGIN_APPLY:-}" == "1" ]]; then
     WEBTOP_LOGIN_REFRESH=1 cmd_login_refresh || true
   fi
+  if [[ "${WEBTOP_ADMIN_RUN:-}" == "1" ]]; then
+    if [[ "$update_rc" -eq 0 ]]; then
+      admin_mark_run success ""
+    else
+      admin_mark_run failed "self-update exit ${update_rc}"
+    fi
+  fi
   return "$update_rc"
 }
 
@@ -3984,6 +3993,171 @@ admin_collect() {
   rm -f "$meta" "$rows"
 }
 
+admin_dir() {
+  printf '%s' "${WEBTOP_ADMIN_DIR:-$ROOT/deploy/logs/admin}"
+}
+
+admin_use_systemd() {
+  have systemctl || return 1
+  [[ -d /run/systemd/system ]] || return 1
+  [[ "$(id -u)" -eq 0 ]]
+}
+
+admin_mark_run() {
+  local state=$1 error=$2 dir started finished before after
+  dir=$(admin_dir)
+  started=${WEBTOP_ADMIN_STARTED:-}
+  before=${WEBTOP_ADMIN_BEFORE:-}
+  if [[ "$state" == "running" ]]; then
+    finished=""
+    after=""
+  else
+    finished=$(health_stamp)
+    after=$(version_script_rev)
+  fi
+  have python3 || return 0
+  python3 "$ROOT/deploy/certadmin/dashboard.py" --write-run-status \
+    "$dir" "$state" "$started" "$finished" "$before" "$after" "${WEBTOP_ADMIN_CN:-}" "$error" \
+    || warn "업데이트 상태를 쓰지 못했습니다."
+  health_log_line admin update "$started" "state=${state} cn=${WEBTOP_ADMIN_CN:-}"
+  note_update "admin update state=${state} cn=${WEBTOP_ADMIN_CN:-}"
+}
+
+admin_parse_request() {
+  local file=$1 line key value action="" at="" cn="" n=0 size
+  [[ -f "$file" ]] || return 1
+  size=$(stat -c %s "$file" 2>/dev/null || echo 99999)
+  [[ "$size" -le 512 ]] || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -n "$line" ]] || continue
+    n=$((n + 1))
+    [[ "$n" -le 3 ]] || return 1
+    [[ "$line" == *=* ]] || return 1
+    key=${line%%=*}
+    value=${line#*=}
+    case "$key" in
+      action)
+        [[ -z "$action" && "$value" == "update" ]] || return 1
+        action=$value
+        ;;
+      at)
+        [[ -z "$at" && "$value" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{4}$ ]] || return 1
+        at=$value
+        ;;
+      cn)
+        [[ -z "$cn" && "$value" =~ ^[A-Za-z0-9._@-]{1,64}$ ]] || return 1
+        cn=$value
+        ;;
+      *) return 1 ;;
+    esac
+  done <"$file"
+  [[ -n "$action" && -n "$at" && -n "$cn" ]] || return 1
+  printf '%s\n' "$cn"
+}
+
+cmd_admin_requests() {
+  local dir file cn rc=0
+  dir=$(admin_dir)
+  file="$dir/requests/update.request"
+  mkdir -p "$dir/requests" || return 1
+  exec 7>>"$dir/update.lock"
+  if ! flock -n 7; then
+    info "업데이트 요청 처리가 이미 실행 중입니다."
+    return 0
+  fi
+  [[ -f "$file" ]] || return 0
+  if [[ -f "$dir/update-status.json" ]] && grep -q '"state": "running"' "$dir/update-status.json"; then
+    WEBTOP_ADMIN_CN=${WEBTOP_ADMIN_CN:-}
+    WEBTOP_ADMIN_STARTED=${WEBTOP_ADMIN_STARTED:-}
+    WEBTOP_ADMIN_BEFORE=${WEBTOP_ADMIN_BEFORE:-}
+    export WEBTOP_ADMIN_CN WEBTOP_ADMIN_STARTED WEBTOP_ADMIN_BEFORE
+    admin_mark_run failed "previous run stopped"
+  fi
+  if ! cn=$(admin_parse_request "$file"); then
+    rm -f "$file"
+    note_update "admin update rejected invalid request"
+    health_log_line admin update-rejected "-" "invalid request removed"
+    return 1
+  fi
+  rm -f "$file"
+  WEBTOP_ADMIN_CN=$cn
+  WEBTOP_ADMIN_BEFORE=$(version_script_rev)
+  WEBTOP_ADMIN_STARTED=$(health_stamp)
+  WEBTOP_ADMIN_RUN=1
+  export WEBTOP_ADMIN_CN WEBTOP_ADMIN_BEFORE WEBTOP_ADMIN_STARTED WEBTOP_ADMIN_RUN
+  admin_mark_run running ""
+  if [[ "${WEBTOP_ADMIN_SKIP_APPLY:-}" == "1" ]]; then
+    admin_mark_run success ""
+    return 0
+  fi
+  OPT_YES=1
+  cmd_self_update self || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    admin_mark_run success ""
+  else
+    admin_mark_run failed "self-update exit ${rc}"
+  fi
+  return "$rc"
+}
+
+admin_requests_cron_line() {
+  local flock_bin
+  flock_bin=$(command -v flock)
+  printf '%s %s -n %s %s admin-requests >> %s 2>&1\n' \
+    "* * * * *" "$flock_bin" "$(admin_dir)/update.lock" "$SCRIPT_PATH" "$(admin_dir)/update-run.log"
+}
+
+cmd_admin_trigger_install() {
+  local dir unit_dir=/etc/systemd/system
+  dir=$(admin_dir)
+  mkdir -p "$dir/requests" || return 1
+  if admin_use_systemd; then
+    cat >"$unit_dir/webtop-admin-requests.service" <<EOF
+[Unit]
+Description=Apply one webtop admin update request
+
+[Service]
+Type=oneshot
+ExecStart=${SCRIPT_PATH} admin-requests
+EOF
+    cat >"$unit_dir/webtop-admin-requests.path" <<EOF
+[Unit]
+Description=Watch webtop admin update requests
+
+[Path]
+PathExists=${dir}/requests/update.request
+Unit=webtop-admin-requests.service
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now webtop-admin-requests.path
+    ok "systemd 경로 유닛을 켰습니다. ${dir}/requests/update.request"
+    return 0
+  fi
+  if have systemctl && [[ -d /run/systemd/system ]] && [[ "$(id -u)" -ne 0 ]]; then
+    err "systemd 경로 유닛은 root 가 필요합니다."
+    err "예: sudo ${SCRIPT_PATH} admin-trigger-install"
+    info "지금은 1분 cron 으로 대신 등록합니다."
+  else
+    info "systemd 가 없어 1분 cron 으로 등록합니다."
+  fi
+  have flock || { err "flock 이 없습니다."; return 1; }
+  command -v "$CRONTAB" >/dev/null 2>&1 || { err "crontab 명령이 없습니다."; return 1; }
+  if read_crontab | grep -q 'admin-requests'; then
+    info "업데이트 요청 cron 이 이미 있습니다."
+    return 0
+  fi
+  local tmp
+  tmp=$(mktemp)
+  read_crontab >"$tmp"
+  admin_requests_cron_line >>"$tmp"
+  write_crontab "$tmp" || return 1
+  rm -f "$tmp"
+  ok "1분마다 업데이트 요청을 확인합니다."
+}
+
 cmd_health_watch() {
   local name line status health oom restarts started output since count max
   if ! have docker; then
@@ -4311,7 +4485,7 @@ cmd_cron_status() {
   local line found=0
   info "UPDATE_MODE=$(env_get UPDATE_MODE)"
   while IFS= read -r line; do
-    [[ "$line" == *'webtop.sh auto-update'* || "$line" == *'webtop.sh health-watch'* || "$line" == *'webtop.sh logs rotate'* || "$line" == "$cron_marker" ]] || continue
+    [[ "$line" == *'webtop.sh auto-update'* || "$line" == *'webtop.sh health-watch'* || "$line" == *'webtop.sh logs rotate'* || "$line" == *'webtop.sh admin-requests'* || "$line" == "$cron_marker" ]] || continue
     info "$line"
     found=1
   done < <(read_crontab)
@@ -4332,6 +4506,7 @@ cmd_cron_remove() {
     /webtop\.sh auto-update/ { next }
     /webtop\.sh logs rotate/ { next }
     /webtop\.sh health-watch/ { next }
+    /webtop\.sh admin-requests/ { next }
     { print }
   ' >"$tmp"
   write_crontab "$tmp"
@@ -4373,6 +4548,7 @@ cmd_cron_install() {
     /webtop\.sh auto-update/ { next }
     /webtop\.sh logs rotate/ { next }
     /webtop\.sh health-watch/ { next }
+    /webtop\.sh admin-requests/ { next }
     { print }
   ' >"$tmp"
   {
@@ -4380,6 +4556,9 @@ cmd_cron_install() {
     cron_command_line "$schedule"
     logs_rotate_cron_line
     health_watch_cron_line
+    if ! admin_use_systemd; then
+      admin_requests_cron_line
+    fi
   } >>"$tmp"
   write_crontab "$tmp"
   rm -f "$tmp"
@@ -4389,6 +4568,9 @@ cmd_cron_install() {
     info "새 버전이 있으면 deploy/logs/update.log 에만 남깁니다."
   else
     info "새 버전이 있으면 확인 없이 적용합니다."
+  fi
+  if admin_use_systemd; then
+    cmd_admin_trigger_install || true
   fi
 }
 
@@ -4510,6 +4692,7 @@ EOF
  7) 로그인 체크 설정
  8) 이미지 정리
  9) 헬스 감시 설치/해제
+10) 업데이트 트리거 설치
  0) 뒤로
 EOF
       ;;
@@ -4662,6 +4845,7 @@ menu_run() {
     4.7) menu_login_settings ;;
     4.8) cmd_prune || true ;;
     4.9) menu_health_watch ;;
+    4.10) cmd_admin_trigger_install || true ;;
     5.1) cmd_precheck || true ;;
     5.2) cmd_env || true ;;
     5.3) cmd_install || true ;;
@@ -4839,6 +5023,8 @@ main() {
     health) cmd_health ;;
     health-watch) cmd_health_watch ;;
     prune) cmd_prune ;;
+    admin-requests) cmd_admin_requests ;;
+    admin-trigger-install) cmd_admin_trigger_install ;;
     __after-pull) cmd_after_pull ;;
     *)
       err "알 수 없는 명령: ${cmd}"
