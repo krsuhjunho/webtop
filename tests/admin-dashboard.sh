@@ -26,6 +26,7 @@ python3 -m py_compile "$ROOT/deploy/certadmin/dashboard.py" "$ROOT/deploy/certad
 
 ADMIN_DATA="$tmp/admin" ADMIN_LOG_DIR="$tmp/logs" python3 - "$ROOT" "$tmp" <<'PY' || fail "dashboard behavior"
 import gzip
+import json
 import os
 import sys
 from datetime import datetime
@@ -121,6 +122,12 @@ restart = open(os.path.join(os.environ["ADMIN_REQUESTS"], "restart.request"), en
 assert restart.startswith("action=restart\n")
 assert "target=nginx\n" in restart
 os.remove(os.path.join(os.environ["ADMIN_REQUESTS"], "restart.request"))
+assert dashboard.submit_action("check", "laptop") == "queued"
+check = open(os.path.join(os.environ["ADMIN_REQUESTS"], "check.request"), encoding="utf-8").read()
+assert check.startswith("action=check\n")
+assert "target=" not in check
+assert dashboard.submit_action("check", "laptop") == "pending"
+os.remove(os.path.join(os.environ["ADMIN_REQUESTS"], "check.request"))
 page = dashboard.page_actions("token")
 assert "재시작 요청" in page
 assert "스택 재생성" in page
@@ -130,6 +137,7 @@ status = os.path.join(os.environ["ADMIN_DATA"], "update-status.json")
 with open(status, "w", encoding="utf-8") as handle:
     handle.write('{"state":"running"}\n')
 assert dashboard.submit_update("laptop") == "running"
+os.environ["CERTADMIN_PROXY_SECRET"] = "abcdef0123456789"
 import certadmin
 enroll = certadmin.page("기기 등록", "<p class='fp'><code>AA:BB</code></p><form><input type='hidden' name='csrf' value='keep'><button>인증서 만들기</button></form>")
 certs = certadmin.page("인증서 관리", "<form method='post' action='/admin/issue'><input type='hidden' name='csrf' value='keep'></form>")
@@ -138,6 +146,38 @@ assert "상태" in enroll and "로그" in enroll and "인증서" in enroll and "
 assert "max-width:640px" in enroll
 assert "keep" in enroll and "keep" in certs
 assert "cdn" not in enroll.lower()
+page = dashboard.page_update("tok")
+assert "지금 확인" in page
+assert "최대 1분" in page
+from http.server import ThreadingHTTPServer
+import threading
+import urllib.error
+import urllib.request
+httpd = ThreadingHTTPServer(("127.0.0.1", 0), certadmin.Handler)
+port = httpd.server_address[1]
+thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+thread.start()
+try:
+    anon = urllib.request.Request(f"http://127.0.0.1:{port}/admin/update/version")
+    try:
+        urllib.request.urlopen(anon, timeout=3)
+        raise SystemExit("version endpoint allowed an anonymous request")
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 403, exc.code
+    admin = urllib.request.Request(
+        f"http://127.0.0.1:{port}/admin/update/version",
+        headers={
+            "X-Certadmin-Auth": "abcdef0123456789",
+            "X-Client-Verify": "SUCCESS",
+            "X-Client-DN": "OU=admin",
+            "X-Client-CN": "laptop",
+        },
+    )
+    with urllib.request.urlopen(admin, timeout=3) as resp:
+        body = json.load(resp)
+    assert "update" in body and "checked_at" in body
+finally:
+    httpd.shutdown()
 print("dashboard checks ok")
 PY
 
@@ -194,6 +234,22 @@ printf 'action=prune-preview\nat=2026-11-30T10:00:00+0900\ncn=laptop\n' >"$tmp/h
 PATH="$tmp/bin:$PATH" env -u WEBTOP_ADMIN_SKIP_APPLY bash "$ROOT/webtop.sh" admin-requests >/dev/null || fail "prune preview failed"
 grep -q 'sha256:old' "$tmp/hostadmin/prune-preview.txt" || fail "preview missed our old image"
 grep -q 'library/nginx' "$tmp/hostadmin/prune-preview.txt" && fail "preview listed another project"
+now=$(date +%s)
+python3 - "$now" "$tmp/hostadmin/version-check.json" <<'PY'
+import json, sys
+json.dump({"checked_at": int(sys.argv[1]), "checked_at_text": "keep", "result": "current", "rev": "abc1234 (2026-11-30)", "variant": "kasm", "update": "최신", "error": ""}, open(sys.argv[2], "w", encoding="utf-8"))
+PY
+printf 'action=check\nat=2026-11-30T10:00:00+0900\ncn=laptop\n' >"$tmp/hostadmin/requests/check.request"
+env -u WEBTOP_ADMIN_SKIP_APPLY bash "$ROOT/webtop.sh" admin-requests >/dev/null || fail "recent check was not skipped"
+[[ ! -f "$tmp/hostadmin/requests/check.request" ]] || fail "skipped check left the request file"
+python3 - "$now" "$tmp/hostadmin/version-check.json" <<'PY' || fail "rate limit rewrote the cached check"
+import json, sys
+data = json.load(open(sys.argv[2], encoding="utf-8"))
+assert data["checked_at"] == int(sys.argv[1]), data
+assert data["result"] == "current"
+assert data["rev"] == "abc1234 (2026-11-30)"
+PY
+grep -q 'requests/check.request' "$ROOT/webtop.sh" || fail "path unit does not watch check requests"
 
 if [[ "$FAIL" -ne 0 ]]; then
   printf 'admin dashboard regression failed\n' >&2

@@ -647,6 +647,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.reply(200, dashboard.update_poll_json(), "application/json; charset=utf-8")
             return
+        if path == "/admin/update/version":
+            if not self.admin_ok():
+                return
+            self.reply(200, dashboard.version_json(), "application/json; charset=utf-8")
+            return
         if path == "/admin/actions":
             if not self.admin_ok():
                 return
@@ -713,6 +718,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/admin/update":
             self.admin_update(form)
+            return
+        if path == "/admin/update/check":
+            self.admin_check(form)
             return
         if path == "/admin/actions":
             self.admin_action(form)
@@ -789,6 +797,21 @@ class Handler(BaseHTTPRequestHandler):
             return
         result = dashboard.submit_update(self.admin_cn())
         audit("update_request", self.admin_cn(), "", result, self.client_ip(), self.country(), self.admin_cn())
+        self.reply(200, dashboard.page_update(token, result), extra=[cookie])
+
+    def admin_check(self, form):
+        if not self.admin_ok():
+            return
+        if not self.csrf_ok(form, "csrf_update"):
+            self.reply(403, page("거부", "<p>CSRF 확인에 실패했습니다.</p>"))
+            return
+        result = dashboard.submit_action("check", self.admin_cn())
+        audit("version_check", self.admin_cn(), "", result, self.client_ip(), self.country(), self.admin_cn())
+        token = secrets.token_urlsafe(32)
+        cookie = ("Set-Cookie", f"csrf_update={token}; HttpOnly; Secure; SameSite=Strict; Path=/admin")
+        if form.get("ajax") == "1":
+            self.reply(200, dashboard.version_json(), "application/json; charset=utf-8", extra=[cookie])
+            return
         self.reply(200, dashboard.page_update(token, result), extra=[cookie])
 
     def admin_action(self, form):

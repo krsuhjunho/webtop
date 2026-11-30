@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -13,6 +14,19 @@ from zoneinfo import ZoneInfo
 ADMIN_DATA = os.environ.get("ADMIN_DATA", "/admin-data")
 LOG_DIR = os.environ.get("ADMIN_LOG_DIR", "/logs")
 ADMIN_REQUESTS = os.environ.get("ADMIN_REQUESTS", "/admin-requests")
+
+
+def check_max_age():
+    raw = os.environ.get("ADMIN_CHECK_MAX_AGE", "600")
+    try:
+        age = int(raw)
+    except (TypeError, ValueError):
+        age = 600
+    if age < 60:
+        return 60
+    if age > 86400:
+        return 86400
+    return age
 LINE_CAP = 200
 TAIL_CAP = 80
 SCAN_CAP = 30000
@@ -252,10 +266,53 @@ def load_run():
     return data if isinstance(data, dict) else None
 
 
+def load_version_check():
+    path = os.path.join(ADMIN_DATA, "version-check.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def version_view():
+    cached = load_version_check() or {}
+    status = (load_status() or {}).get("version") or {}
+    checked = cached.get("checked_at")
+    try:
+        checked = int(checked)
+    except (TypeError, ValueError):
+        checked = 0
+    age = int(time.time()) - checked if checked else -1
+    run = load_run() or {}
+    pending = os.path.exists(os.path.join(ADMIN_REQUESTS, "check.request")) or (
+        run.get("action") == "check" and run.get("state") in ("running", "queued")
+    )
+    word = cached.get("update") or status.get("update") or "확인 안 됨"
+    return {
+        "rev": cached.get("rev") or status.get("rev") or "unknown",
+        "variant": cached.get("variant") or status.get("variant") or "unknown",
+        "update": word,
+        "checked_at": cached.get("checked_at_text") or "",
+        "age": age,
+        "result": cached.get("result") or "",
+        "error": cached.get("error") or "",
+        "pending": pending,
+        "state": "queued" if pending else "idle",
+    }
+
+
+def version_json():
+    view = version_view()
+    view["pending"] = bool(view["pending"])
+    view["max_age"] = check_max_age()
+    return json.dumps(view, ensure_ascii=False)
+
+
 def page_update(token="", result=""):
-    data = load_status() or {}
-    version = data.get("version") or {}
-    word = version.get("update") or "확인 안 됨"
+    view = version_view()
+    word = view["update"]
     klass = " class='warn'" if word == "업데이트 있음" else ""
     run = load_run() or {}
     state = run.get("state") or ""
@@ -274,22 +331,46 @@ def page_update(token="", result=""):
             "<label><input type='checkbox' name='confirm' value='yes'> 실행을 확인합니다</label>"
             "<button>업데이트 요청</button></form>"
         )
+    token_js = json.dumps(token)
     body = (
-        "<section class='card'>"
-        "<p class='muted'>버전은 캐시만 봅니다. 이 페이지는 원격에 묻지 않습니다.</p>"
-        f"<p>버전 {esc(version.get('rev') or 'unknown')}</p>"
-        f"<p>변형 {esc(version.get('variant') or 'unknown')}</p>"
-        f"<p{klass}>업데이트 {esc(word)}</p>"
-        f"<p class='muted'>수집 {esc(data.get('generated') or '-')}</p>"
+        "<section class='card' id='version'>"
+        "<p class='muted'>처음에는 캐시를 보여 줍니다. 확인은 호스트가 하고, 이 페이지는 원격에 직접 묻지 않습니다.</p>"
+        "<p id='ver-state' class='muted'></p>"
+        f"<p>버전 <span id='ver-rev'>{esc(view['rev'])}</span></p>"
+        f"<p>변형 <span id='ver-variant'>{esc(view['variant'])}</span></p>"
+        f"<p id='ver-update'{klass}>업데이트 <span id='ver-word'>{esc(word)}</span></p>"
+        f"<p class='muted'>마지막 확인 <span id='ver-at'>{esc(view['checked_at'] or '없음')}</span></p>"
+        "<p class='muted'>호스트 트리거가 cron 이면 결과는 최대 1분이 걸릴 수 있습니다.</p>"
+        "<form id='check-form' method='post' action='/admin/update/check'>"
+        f"<input type='hidden' name='csrf' value='{esc(token)}'>"
+        "<button>지금 확인</button></form>"
         "</section>"
         "<section class='card'><h2>업데이트 요청</h2>"
         f"<p>{esc(notice)}</p>{form}"
         "<pre id='run'></pre></section>"
-        "<script>function show(text){var el=document.getElementById('run');if(el)el.textContent=text||'';}"
-        "function poll(){fetch('/admin/update/poll').then(function(r){return r.json()}).then(function(j){"
-        "show(j.text||'');if(j.state==='running'||j.state==='queued')setTimeout(poll,3000);})"
-        ".catch(function(){show('연결이 끊겼습니다. 다시 연결합니다.');setTimeout(poll,3000);});}"
-        "poll();</script>"
+        "<script>"
+        f"var checkToken={token_js};var checkMaxAge={check_max_age()};var checkAge={view['age']};"
+        f"var checkPending={'true' if view['pending'] else 'false'};"
+        "function text(id,value){var el=document.getElementById(id);if(el)el.textContent=value||'';}"
+        "function applyVersion(j){text('ver-rev',j.rev||'unknown');text('ver-variant',j.variant||'unknown');"
+        "text('ver-word',j.update||'확인 안 됨');text('ver-at',j.checked_at||'없음');"
+        "var word=document.getElementById('ver-update');if(word)word.className=(j.update==='업데이트 있음')?'warn':'';}"
+        "function show(value){text('run',value);}"
+        "function pollRun(){fetch('/admin/update/poll').then(function(r){return r.json()}).then(function(j){"
+        "show(j.text||'');if(j.state==='running'||j.state==='queued')setTimeout(pollRun,3000);})"
+        ".catch(function(){show('연결이 끊겼습니다. 다시 연결합니다.');setTimeout(pollRun,3000);});}"
+        "function pollVersion(left){fetch('/admin/update/version').then(function(r){return r.json()}).then(function(j){"
+        "applyVersion(j);text('ver-state',(j.state==='running'||j.state==='queued'||j.pending)?'확인 중…':'');"
+        "if((j.state==='running'||j.state==='queued'||j.pending)&&left>0)setTimeout(function(){pollVersion(left-1);},3000);"
+        "}).catch(function(){text('ver-state','연결이 끊겼습니다. 다시 연결합니다.');"
+        "if(left>0)setTimeout(function(){pollVersion(left-1);},3000);});}"
+        "function askCheck(){text('ver-state','확인 중…');"
+        "fetch('/admin/update/check',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},"
+        "body:'ajax=1&csrf='+encodeURIComponent(checkToken)}).then(function(){pollVersion(30);})"
+        ".catch(function(){text('ver-state','연결이 끊겼습니다. 다시 연결합니다.');pollVersion(30);});}"
+        "if(checkPending){text('ver-state','확인 중…');pollVersion(30);}"
+        "else if(checkAge<0||checkAge>checkMaxAge){askCheck();}"
+        "pollRun();</script>"
     )
     return shell("업데이트", body)
 
@@ -343,6 +424,7 @@ def safe_cn(cn):
 
 
 REQUEST_FILES = {
+    "check": "check.request",
     "update": "update.request",
     "restart": "restart.request",
     "recreate": "recreate.request",
@@ -889,7 +971,7 @@ def write_run_status(directory, state, started, finished, before, after, cn, err
     if state not in ("queued", "running", "success", "failed"):
         raise SystemExit("bad state")
     cn = safe_cn(cn)
-    if action not in ("", "update", "restart", "recreate", "prune-preview", "prune"):
+    if action not in ("", "check", "update", "restart", "recreate", "prune-preview", "prune"):
         action = "-"
     if target not in ("", "webtop", "nginx", "certadmin", "filebrowser"):
         target = "-"
@@ -919,6 +1001,31 @@ def write_run_status(directory, state, started, finished, before, after, cn, err
         )
 
 
+def write_version_check(directory, checked_at, checked_text, result, error, rev, variant, update):
+    if result not in ("current", "behind", "dirty", "error", "skipped"):
+        result = "error"
+    try:
+        stamp = int(checked_at)
+    except (TypeError, ValueError):
+        stamp = 0
+    payload = {
+        "checked_at": stamp,
+        "checked_at_text": one_line(checked_text),
+        "result": result,
+        "error": one_line(error),
+        "rev": one_line(rev),
+        "variant": one_line(variant),
+        "update": one_line(update),
+    }
+    os.makedirs(directory, exist_ok=True)
+    dest = os.path.join(directory, "version-check.json")
+    tmp = dest + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False)
+        handle.write("\n")
+    os.replace(tmp, dest)
+
+
 def main(argv):
     if len(argv) >= 2 and argv[1] == "--redact":
         for line in sys.stdin:
@@ -929,6 +1036,9 @@ def main(argv):
         return 0
     if argv[1] == "--write-run-status" and len(argv) in (10, 12):
         write_run_status(*argv[2:])
+        return 0
+    if len(argv) == 10 and argv[1] == "--write-version-check":
+        write_version_check(*argv[2:])
         return 0
     sys.stderr.write("usage: dashboard.py --redact | --build-status DIR META ROWS | --write-run-status ...\n")
     return 1
