@@ -2,7 +2,9 @@ FROM python:3.13-alpine
 
 RUN apk add --no-cache openssl ca-certificates
 
-COPY certadmin.py guide.py /app/
+# Every module certadmin.py imports must be in this directory.
+# tests/certadmin-image.sh builds the image and imports certadmin.
+COPY *.py /app/
 
 WORKDIR /app
 USER root
