@@ -19,7 +19,16 @@ services:
     image: ghcr.io/krsuhjunho/webtop:${IMAGE_TAG:-latest}
     container_name: webtop
     restart: unless-stopped
-    shm_size: "2gb"
+    # Empty WEBTOP_MEM_LIMIT: webtop.sh exports about 75% of host RAM.
+    # 0 leaves the container unlimited. shm stays 2gb unless WEBTOP_SHM_SIZE is set.
+    mem_limit: ${WEBTOP_MEM_LIMIT:-0}
+    shm_size: ${WEBTOP_SHM_SIZE:-2gb}
+    healthcheck:
+      test: ["CMD-SHELL", "if command -v curl >/dev/null 2>&1; then curl -fsS -o /dev/null --max-time 3 http://127.0.0.1:3000/; elif command -v wget >/dev/null 2>&1; then wget -q -T 3 -O /dev/null http://127.0.0.1:3000/; else bash -c 'echo >/dev/tcp/127.0.0.1/3000'; fi"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
     security_opt:
       - seccomp:unconfined
     environment:
@@ -72,6 +81,13 @@ services:
     image: webtop-certadmin:local
     container_name: webtop-certadmin
     restart: unless-stopped
+    mem_limit: ${CERTADMIN_MEM_LIMIT:-256m}
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).read()\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     environment:
       CERT_DIR: /certs
       LOG_PATH: /logs/certadmin.log
@@ -91,6 +107,13 @@ services:
     image: webtop-nginx:local
     container_name: webtop-nginx
     restart: unless-stopped
+    mem_limit: ${NGINX_MEM_LIMIT:-256m}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -T 3 -O /dev/null http://127.0.0.1:8090/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     depends_on:
       - webtop
       - geoipupdate

@@ -196,7 +196,7 @@ webtop status
 
 root 가 아니면 링크를 만들지 않고 sudo 예를 출력합니다. `link 다른이름` 이면 `/usr/local/bin/다른이름` 이 됩니다. `cron-install` 은 링크가 아니라 저장소 안의 절대 경로를 crontab 에 넣습니다.
 
-인자 없이 실행하면 기능별 두 단계 번호 메뉴가 나옵니다. 맨 위에는 `webtop version` 과 같이 커밋, 날짜, 변형, 캐시에 있는 업데이트 유무가 나옵니다. 이미지 조회나 원격 확인은 하지 않습니다. 1 상태/모니터링(상태, 로그, 접속 로그, GeoIP), 2 스택 관리(시작, 중지, 재시작, 성능, 변형, 파일 브라우저), 3 인증서/접근(일회용 등록 링크가 첫 항목), 4 업데이트/유지보수(확인, 저장소와 이미지, 이미지만, 스크립트만, 주간 cron, 로그 로테이션, 로그인 체크), 5 설치/초기 설정입니다. 하위 메뉴에서 0 이나 Enter 는 메인으로 돌아가고, 작업을 마치면 Enter 로 같은 하위 메뉴에 돌아옵니다. 메인에서 `3.1` 처럼 누르면 그 항목을 바로 실행합니다. CA 가 이미 있을 때 CA 생성, 인증서 폐기, 스택 중지는 y/N 으로 확인합니다. 같은 일을 명령으로도 실행할 수 있습니다. `./webtop.sh logs`(또는 `log`)를 터미널에서 인자 없이 실행하면 로그 번호 메뉴가 나옵니다. 대상을 고른 뒤 최근 100줄, 실시간, 최근 1시간, less 중 하나를 고릅니다. Ctrl+C 는 스크립트를 끝내지 않고 로그 메뉴로 돌아옵니다. 파일 브라우저가 꺼져 있으면 그 항목은 흐리게 표시되고 선택해도 열지 않습니다. 스크립트에서는 `./webtop.sh logs 3`, `./webtop.sh logs nginx -n 50`, `./webtop.sh logs access --since '2026-11-30 14:00' --until '15:00'`, `./webtop.sh logs --ranges` 처럼 번호나 이름을 줍니다. 메뉴의 시간 범위는 오늘, 어제, 최근 1·6·24시간과 직접 입력입니다. 가진 데이터 밖이면 기간을 보여 주고 빈 결과를 내지 않습니다. 각 항목 옆에는 가장 오래된 줄과 가장 새로운 줄의 시각(JST)이 나옵니다. 접속 로그는 `deploy/logs/access.log` 의 기록(등록 토큰은 이미 가려져 있음)을 시간(JST), IP, 국가, 요청, 상태로 보여 줍니다. 컨테이너가 없거나 파일이 없으면 경로와 함께 오류를 냅니다.
+인자 없이 실행하면 기능별 두 단계 번호 메뉴가 나옵니다. 맨 위에는 `webtop version` 과 같이 커밋, 날짜, 변형, 캐시에 있는 업데이트 유무가 나옵니다. 이미지 조회나 원격 확인은 하지 않습니다. 1 상태/모니터링(상태, 로그, 접속 로그, GeoIP, 헬스), 2 스택 관리(시작, 중지, 재시작, 성능, 변형, 파일 브라우저), 3 인증서/접근(일회용 등록 링크가 첫 항목), 4 업데이트/유지보수(확인, 저장소와 이미지, 이미지만, 스크립트만, 주간 cron, 로그 로테이션, 로그인 체크, 이미지 정리, 헬스 감시), 5 설치/초기 설정입니다. 하위 메뉴에서 0 이나 Enter 는 메인으로 돌아가고, 작업을 마치면 Enter 로 같은 하위 메뉴에 돌아옵니다. 메인에서 `3.1` 처럼 누르면 그 항목을 바로 실행합니다. CA 가 이미 있을 때 CA 생성, 인증서 폐기, 스택 중지는 y/N 으로 확인합니다. 같은 일을 명령으로도 실행할 수 있습니다. `./webtop.sh logs`(또는 `log`)를 터미널에서 인자 없이 실행하면 로그 번호 메뉴가 나옵니다. 대상을 고른 뒤 최근 100줄, 실시간, 최근 1시간, less 중 하나를 고릅니다. Ctrl+C 는 스크립트를 끝내지 않고 로그 메뉴로 돌아옵니다. 파일 브라우저가 꺼져 있으면 그 항목은 흐리게 표시되고 선택해도 열지 않습니다. 스크립트에서는 `./webtop.sh logs 3`, `./webtop.sh logs nginx -n 50`, `./webtop.sh logs access --since '2026-11-30 14:00' --until '15:00'`, `./webtop.sh logs --ranges` 처럼 번호나 이름을 줍니다. 메뉴의 시간 범위는 오늘, 어제, 최근 1·6·24시간과 직접 입력입니다. 가진 데이터 밖이면 기간을 보여 주고 빈 결과를 내지 않습니다. 각 항목 옆에는 가장 오래된 줄과 가장 새로운 줄의 시각(JST)이 나옵니다. 접속 로그는 `deploy/logs/access.log` 의 기록(등록 토큰은 이미 가려져 있음)을 시간(JST), IP, 국가, 요청, 상태로 보여 줍니다. 컨테이너가 없거나 파일이 없으면 경로와 함께 오류를 냅니다.
 
 ```bash
 ./webtop.sh                  # 메뉴
@@ -398,7 +398,11 @@ Nginx 접근 로그는 `deploy/logs` 에 쌓입니다.
 
 국가가 비어 있고 `private=1` 이면 사설망입니다. `verify` 는 성공 시 `SUCCESS` 입니다.
 
-`access.log`, `error.log`, `stream.log` 는 기본으로 회전되지 않습니다. `./webtop.sh logs rotate` 가 하루가 지났거나 20MB 를 넘긴 파일을 돌리고, 직전 파일은 다음 회전에 gzip 합니다. 14개까지 두고, 실행 중인 nginx 에는 `nginx -s reopen` 을 보냅니다. `cron-install` 과 root 의 `link` 는 매일 04:15 에 이 명령을 넣습니다. 이미 cron 만 있는 서버는 `cron-install` 을 다시 실행하세요. 주간 `auto-update` 도 한 번 회전을 시도합니다. 같은 설정의 logrotate 예시는 `deploy/logrotate.example` 입니다.
+`access.log`, `error.log`, `stream.log`, `health.log` 는 기본으로 회전되지 않습니다. `./webtop.sh logs rotate` 가 하루가 지났거나 20MB 를 넘긴 파일을 돌리고, 직전 파일은 다음 회전에 gzip 합니다. 14개까지 두고, nginx 로그를 돌렸으면 실행 중인 nginx 에 `nginx -s reopen` 을 보냅니다. `cron-install` 과 root 의 `link` 는 매일 04:15 에 이 명령을 넣고, 2분마다 `health-watch` 도 넣습니다. 이미 cron 만 있는 서버는 `cron-install` 을 다시 실행하세요. 주간 `auto-update` 도 한 번 회전을 시도합니다. 같은 설정의 logrotate 예시는 `deploy/logrotate.example` 입니다.
+
+`webtop`, `webtop-nginx`, `webtop-certadmin` 은 healthcheck 를 가집니다. 데스크톱은 컨테이너 안 3000번, nginx 는 `127.0.0.1:8090/healthz`, certadmin 은 `127.0.0.1:8080/healthz` 입니다. 이 검사는 접속 로그에 남기지 않습니다. compose 의 재시작 정책은 unhealthy 를 다시 시작하지 않으므로 `health-watch` 가 합니다. 한 시간에 `HEALTH_MAX_RESTARTS`(기본 3)번을 넘으면 멈추고 `deploy/logs/health.log` 에 시각(JST), 컨테이너, 이유, 마지막 검사 출력을 남깁니다. `./webtop.sh logs health` 와 시간 범위로 볼 수 있습니다. `./webtop.sh health` 는 헬스, 재시작 횟수, 마지막 시작, CPU, 메모리, OOM, 디스크 여유를 보여 줍니다. 여유 15% 미만이면 여기와 로그인 알림에 경고가 나옵니다.
+
+`WEBTOP_MEM_LIMIT` 가 비어 있으면 스택을 시작할 때 호스트 메모리의 약 75% 를 webtop 에 겁니다. `0` 은 제한이 없습니다. nginx 와 certadmin 은 기본 256m 입니다. 브라우저용 shm 은 2gb 입니다. `IMAGE_PRUNE=on`(기본)이면 self-update 나 이미지 업데이트 뒤에 `ghcr.io/krsuhjunho/webtop` 과 로컬 nginx, certadmin 이미지 가운데 어떤 컨테이너도 쓰지 않는 것만 지웁니다. 다른 프로젝트 이미지와 `docker system prune` 은 쓰지 않습니다. `UPDATE_PRUNE=0` 은 이 정리를 끄지 않습니다. 끄려면 `IMAGE_PRUNE=off` 입니다. `./webtop.sh prune` 은 지울 목록을 먼저 보여주고, 터미널에서는 y/N 으로 확인합니다.
 
 ## 업데이트
 

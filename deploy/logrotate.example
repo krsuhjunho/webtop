@@ -4,7 +4,8 @@
 
 /path/to/webtop/deploy/logs/access.log
 /path/to/webtop/deploy/logs/error.log
-/path/to/webtop/deploy/logs/stream.log {
+/path/to/webtop/deploy/logs/stream.log
+/path/to/webtop/deploy/logs/health.log {
     daily
     rotate 14
     size 20M

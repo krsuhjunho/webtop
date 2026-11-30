@@ -55,6 +55,8 @@ CERTADMIN_LOG="${WEBTOP_CERTADMIN_LOG:-$ROOT/deploy/logs/certadmin.log}"
 LOG_TAIL=100
 UPDATE_LOG="${WEBTOP_UPDATE_LOG:-$ROOT/deploy/logs/update.log}"
 UPDATE_LOCK="$ROOT/deploy/logs/update.lock"
+HEALTH_LOG="${WEBTOP_HEALTH_LOG:-$ROOT/deploy/logs/health.log}"
+HEALTH_LOCK="$ROOT/deploy/logs/health.lock"
 IMAGE_NAME="ghcr.io/krsuhjunho/webtop"
 IMAGE_REF="${IMAGE_NAME}:latest"
 CRONTAB=${CRONTAB:-crontab}
@@ -167,6 +169,7 @@ usage() {
 인자 없이 실행하면 기능별 번호 메뉴가 나옵니다.
   1 상태/모니터링   2 스택 관리   3 인증서/접근
   4 업데이트/유지보수   5 설치/초기 설정   0 종료
+  상태에는 헬스 상태가 있고, 유지보수에는 이미지 정리와 헬스 감시가 있습니다.
   하위 메뉴에서 0 이나 Enter 는 메인으로 돌아갑니다.
   메인에서 3.1 처럼 그룹.번호를 누르면 그 항목을 바로 실행합니다.
 
@@ -190,11 +193,14 @@ usage() {
                         -v, --version 와 같음. --check 는 캐시를 새로 고칩니다
   logs|log [대상]       번호 메뉴 또는 지정한 로그
                         1|all  2|webtop  3|access  4|error  5|certadmin
-                        6|filebrowser  7|update  8|login  9|errors
+                        6|filebrowser  7|update  8|login  9|errors  10|health
                         nginx|geoipupdate 는 그 컨테이너 로그
                         -f  -n N  --since 시각  --until 시각  --errors
                         --ranges 는 가진 기간만 보여 줍니다
-  logs rotate           nginx 로그를 회전하고 컨테이너에 reopen
+  logs rotate           nginx 와 health 로그를 회전하고 nginx 에 reopen
+  health                컨테이너 헬스, 재시작, CPU, 메모리, OOM, 디스크
+  health-watch          unhealthy 컨테이너를 다시 시작. cron 이 2분마다 실행
+  prune                 우리 이미지 중 쓰지 않는 것만 미리보기 후 삭제
   access                접속 로그 (access-log 와 같음)
   access-log [종류]     access|certadmin|update. 메뉴에서는 따라가기
   geo-status            GeoIP DB, 허용 국가, Nginx 네트워크 모드
@@ -209,7 +215,7 @@ usage() {
   motd                  로그인 알림. 오래됐으면 지금 업데이트할지 묻습니다
   login-check           motd 와 같음. install, uninstall, status, refresh
   auto-update           cron 용. UPDATE_MODE 에 따라 확인 또는 적용
-  cron-install          주간 cron 등록
+  cron-install          주간 cron 과 헬스 감시 등록
   cron-remove           주간 cron 제거
   cron-status           주간 cron 상태
   link [이름]           /usr/local/bin 링크와 로그인 알림. 기본 이름은 webtop
@@ -273,6 +279,7 @@ compose() {
     shift
   fi
   ensure_variant_env || return 1
+  ensure_resource_env
   apply_config_source
   export FILEBROWSER_NOAUTH
   FILEBROWSER_NOAUTH=$(filebrowser_noauth_value)
@@ -290,6 +297,30 @@ compose() {
     args+=(--profile filebrowser)
   fi
   docker compose "${args[@]}" "$@"
+}
+
+mem_limit_default() {
+  local kb mb
+  kb=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo 2>/dev/null || true)
+  [[ "$kb" =~ ^[0-9]+$ ]] || return 1
+  mb=$((kb * 75 / 100 / 1024))
+  [[ "$mb" -ge 256 ]] || mb=256
+  printf '%sm' "$mb"
+}
+
+ensure_resource_env() {
+  local mem shm nginx cert
+  mem=$(env_get WEBTOP_MEM_LIMIT)
+  if [[ -z "$mem" ]]; then
+    mem=$(mem_limit_default || true)
+  fi
+  export WEBTOP_MEM_LIMIT="${mem:-0}"
+  shm=$(env_get WEBTOP_SHM_SIZE)
+  export WEBTOP_SHM_SIZE="${shm:-2gb}"
+  nginx=$(env_get NGINX_MEM_LIMIT)
+  export NGINX_MEM_LIMIT="${nginx:-256m}"
+  cert=$(env_get CERTADMIN_MEM_LIMIT)
+  export CERTADMIN_MEM_LIMIT="${cert:-256m}"
 }
 
 https_port_configured() {
@@ -1783,7 +1814,7 @@ _webtop_complete() {
   local cur
   cur="\${COMP_WORDS[COMP_CWORD]}"
   if [[ \${COMP_CWORD} -eq 1 ]]; then
-    COMPREPLY=( \$(compgen -W "precheck env ca server client enroll list revoke start stop restart status logs log access access-log geo-status geo-test profile variant filebrowser self-update upgrade update check-update auto-update cron-install cron-remove cron-status install link motd login-check version" -- "\$cur") )
+    COMPREPLY=( \$(compgen -W "precheck env ca server client enroll list revoke start stop restart status logs log access access-log geo-status geo-test profile variant filebrowser self-update upgrade update check-update auto-update cron-install cron-remove cron-status install link motd login-check version health health-watch prune" -- "\$cur") )
   fi
 }
 complete -F _webtop_complete ${name}
@@ -1813,6 +1844,7 @@ cmd_link() {
   write_bash_completion "$name"
   cmd_login_install || true
   logs_ensure_rotate_cron || true
+  health_ensure_cron || true
 }
 
 cmd_filebrowser() {
@@ -2179,9 +2211,10 @@ logs_dispatch() {
     7|update|cron) logs_view_file update "$UPDATE_LOG" "$mode" ;;
     8|login|login-check) logs_view_file login "$(login_cache_file)" "$mode" ;;
     9|errors) logs_show_errors "$mode" ;;
+    10|health) logs_view_file health "$HEALTH_LOG" "$mode" ;;
     nginx|geoipupdate) logs_view_container "$spec" "$mode" ;;
     *)
-      err "로그 대상은 1-9, all, webtop, nginx, access, error, certadmin, filebrowser, update, login, errors 입니다."
+      err "로그 대상은 1-10, all, webtop, nginx, access, error, certadmin, filebrowser, update, login, errors, health 입니다."
       return 1
       ;;
   esac
@@ -2355,6 +2388,7 @@ logs_source_span() {
     5|certadmin) logs_file_span "$CERTADMIN_LOG" ;;
     7|update|cron) logs_file_span "$UPDATE_LOG" ;;
     8|login|login-check) logs_file_span "$(login_cache_file)" ;;
+    10|health) logs_file_span "$HEALTH_LOG" ;;
     2|webtop|kasm) logs_docker_span webtop ;;
     nginx|geoipupdate|filebrowser)
       name=$(service_container "$spec") || return 1
@@ -2378,7 +2412,7 @@ logs_span_text() {
 
 logs_print_ranges() {
   local spec label
-  for spec in "1 전체 컨테이너" "2 webtop" "3 nginx access" "4 nginx error" "5 certadmin" "7 update" "8 login-check"; do
+  for spec in "1 전체 컨테이너" "2 webtop" "3 nginx access" "4 nginx error" "5 certadmin" "7 update" "8 login-check" "10 health"; do
     label=${spec#* }
     spec=${spec%% *}
     printf '%s: %s\n' "$label" "$(logs_span_text "$spec")"
@@ -2567,13 +2601,17 @@ logs_rotate_file() {
 }
 
 logs_rotate() {
-  local dir did_rotate=0
+  local dir did_rotate=0 nginx_rotated=0
   dir=$(dirname "$ACCESS_LOG")
-  if logs_rotate_file "$ACCESS_LOG"; then did_rotate=1; fi
-  if logs_rotate_file "${WEBTOP_NGINX_ERROR_LOG:-$dir/error.log}"; then did_rotate=1; fi
-  if logs_rotate_file "$dir/stream.log"; then did_rotate=1; fi
+  if logs_rotate_file "$ACCESS_LOG"; then did_rotate=1; nginx_rotated=1; fi
+  if logs_rotate_file "${WEBTOP_NGINX_ERROR_LOG:-$dir/error.log}"; then did_rotate=1; nginx_rotated=1; fi
+  if logs_rotate_file "$dir/stream.log"; then did_rotate=1; nginx_rotated=1; fi
+  if logs_rotate_file "$HEALTH_LOG"; then did_rotate=1; fi
   if [[ "$did_rotate" -eq 0 ]]; then
-    info "회전할 nginx 로그가 없습니다. 오늘 이미 돌았고 20MB 보다 작습니다."
+    info "회전할 로그가 없습니다. 오늘 이미 돌았고 20MB 보다 작습니다."
+    return 0
+  fi
+  if [[ "$nginx_rotated" -eq 0 ]]; then
     return 0
   fi
   if have docker && docker inspect -f '{{.State.Running}}' webtop-nginx 2>/dev/null | grep -qx true; then
@@ -2607,6 +2645,43 @@ logs_ensure_rotate_cron() {
   info "매일 04:15 에 로그 회전을 등록했습니다."
 }
 
+health_watch_cron_line() {
+  local flock_bin
+  flock_bin=$(command -v flock)
+  printf '%s %s -n %s env WEBTOP_HEALTH_FLOCKED=1 %s health-watch >> %s 2>&1\n' \
+    "*/2 * * * *" "$flock_bin" "$HEALTH_LOCK" "$SCRIPT_PATH" "$HEALTH_LOG"
+}
+
+health_ensure_cron() {
+  local tmp line
+  have flock || return 0
+  command -v "$CRONTAB" >/dev/null 2>&1 || return 0
+  line=$(health_watch_cron_line)
+  if read_crontab | grep -q 'health-watch'; then
+    info "헬스 감시 cron 이 이미 있습니다."
+    return 0
+  fi
+  tmp=$(mktemp)
+  read_crontab >"$tmp"
+  printf '%s\n' "$line" >>"$tmp"
+  write_crontab "$tmp" || return 1
+  rm -f "$tmp"
+  info "2분마다 헬스 감시를 등록했습니다."
+}
+
+health_remove_cron() {
+  local tmp
+  if ! command -v "$CRONTAB" >/dev/null 2>&1; then
+    err "crontab 명령이 없습니다."
+    return 1
+  fi
+  tmp=$(mktemp)
+  read_crontab | awk '/webtop\.sh health-watch/ { next } { print }' >"$tmp"
+  write_crontab "$tmp"
+  rm -f "$tmp"
+  ok "헬스 감시 cron 을 제거했습니다."
+}
+
 logs_draw_sources() {
   local variant
   logs_style
@@ -2626,6 +2701,7 @@ logs_draw_sources() {
   printf ' 7) self-update / cron 로그  (%s)\n' "$(logs_span_text update)"
   printf ' 8) login-check 캐시  (%s)\n' "$(logs_span_text login)"
   printf ' 9) 에러만 모아보기\n'
+  printf '10) health 감시 로그  (%s)\n' "$(logs_span_text health)"
   printf ' 0) 종료\n'
 }
 
@@ -2659,7 +2735,7 @@ logs_interactive_menu() {
   local choice mode_choice mode
   while true; do
     logs_draw_sources
-    choice=$(logs_read_choice "번호: " 9) || return 0
+    choice=$(logs_read_choice "번호: " 10) || return 0
     case "$choice" in
       q|0) return 0 ;;
     esac
@@ -3080,6 +3156,8 @@ cmd_after_pull() {
   if [[ "$next_step" == "auto" ]]; then
     OPT_YES=1
     cmd_update || update_rc=$?
+  else
+    maybe_prune_after_update
   fi
   if [[ "${WEBTOP_LOGIN_APPLY:-}" == "1" ]]; then
     WEBTOP_LOGIN_REFRESH=1 cmd_login_refresh || true
@@ -3184,6 +3262,7 @@ cmd_self_update() {
   note_update "저장소를 ${before} 에서 ${after} 로 맞췄습니다."
   maybe_reexec_after_pull "$before" "$after" "$next_step"
   rebuild_pulled_services "$before" "$after"
+  maybe_prune_after_update
 }
 
 login_git_fetch() {
@@ -3523,6 +3602,7 @@ cmd_login_show() {
   if [[ "$pending" -eq 1 ]] || login_show_version; then
     version_line
   fi
+  login_warn_disk
   [[ "$pending" -eq 1 ]] || return 0
   tag=$(login_cache_get tag)
   login_print_pending "$repo" "$image" "$tag"
@@ -3756,9 +3836,287 @@ cmd_check_update() {
   return 10
 }
 
-prune_old_images() {
-  info "사용하지 않는 webtop 이미지를 지웁니다."
-  docker image prune -f --filter "label=org.opencontainers.image.title=webtop" >/dev/null || true
+disk_free_pct() {
+  local target=$1 used
+  used=$(df -P "$target" 2>/dev/null | awk 'NR==2 { gsub(/%/, "", $5); print $5 }')
+  [[ "$used" =~ ^[0-9]+$ ]] || return 1
+  printf '%s' $((100 - used))
+}
+
+disk_low_message() {
+  printf '디스크 여유 %s%% 입니다. 15%% 미만이면 ./webtop.sh prune 로 우리 이미지만 지울 수 있습니다.' "$1"
+}
+
+login_warn_disk() {
+  local pct
+  pct=$(disk_free_pct "$ROOT" || true)
+  [[ "$pct" =~ ^[0-9]+$ ]] || return 0
+  [[ "$pct" -lt 15 ]] || return 0
+  login_notice "$(disk_low_message "$pct")"
+}
+
+redact_secrets() {
+  local text=$1 key val
+  for key in CERTADMIN_PROXY_SECRET MAXMIND_LICENSE_KEY; do
+    val=$(env_get "$key")
+    [[ -n "$val" ]] || continue
+    text=${text//"$val"/***}
+  done
+  text=${text//$'\r'/ }
+  text=${text//$'\n'/ }
+  printf '%s' "${text:0:180}"
+}
+
+health_stamp() {
+  TZ=Asia/Tokyo date '+%Y-%m-%dT%H:%M:%S%z'
+}
+
+health_log_line() {
+  local container=$1 reason=$2 started=$3 output=$4
+  mkdir -p "$(dirname "$HEALTH_LOG")"
+  printf '%s container=%s reason=%s started=%s output=%s\n' \
+    "$(health_stamp)" "$container" "$reason" "$started" "$(redact_secrets "$output")" >>"$HEALTH_LOG"
+}
+
+health_count_recent() {
+  local container=$1 reason=$2 since=$3 line stamp epoch n=0
+  [[ -f "$HEALTH_LOG" ]] || { printf '0'; return 0; }
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" == *"container=${container} "* && "$line" == *"reason=${reason} "* ]] || continue
+    stamp=${line%% *}
+    epoch=$(date -d "$stamp" +%s 2>/dev/null || true)
+    [[ "$epoch" =~ ^[0-9]+$ ]] || continue
+    [[ "$epoch" -ge "$since" ]] || continue
+    n=$((n + 1))
+  done <"$HEALTH_LOG"
+  printf '%s' "$n"
+}
+
+health_max_restarts() {
+  local max
+  max=$(env_get HEALTH_MAX_RESTARTS)
+  max=${max:-3}
+  [[ "$max" =~ ^[0-9]+$ && "$max" -ge 1 ]] || max=3
+  printf '%s' "$max"
+}
+
+health_targets() {
+  printf '%s\n' webtop webtop-nginx webtop-certadmin
+}
+
+cmd_health_watch() {
+  local name line status health oom restarts started output since count max
+  if ! have docker; then
+    err "docker 가 없습니다."
+    return 1
+  fi
+  mkdir -p "$ROOT/deploy/logs"
+  if [[ "${WEBTOP_HEALTH_FLOCKED:-}" != "1" ]] && have flock; then
+    exec 8>>"$HEALTH_LOCK"
+    if ! flock -n 8; then
+      info "헬스 감시가 이미 실행 중입니다."
+      return 0
+    fi
+  fi
+  since=$(date -d '1 hour ago' +%s)
+  max=$(health_max_restarts)
+  while IFS= read -r name; do
+    line=$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.OOMKilled}}|{{.RestartCount}}|{{.State.StartedAt}}' "$name" 2>/dev/null || true)
+    [[ -n "$line" ]] || continue
+    IFS='|' read -r status health oom restarts started <<<"$line"
+    output=$(docker inspect -f '{{range .State.Health.Log}}{{.Output}}{{" "}}{{end}}' "$name" 2>/dev/null || true)
+    if [[ "$oom" == "true" ]]; then
+      if ! grep -F -q "container=${name} reason=oom started=${started} " "$HEALTH_LOG" 2>/dev/null; then
+        health_log_line "$name" oom "$started" "OOMKilled restarts=${restarts} ${output}"
+        warn "${name} 이 OOM 으로 죽었습니다."
+      fi
+    fi
+    [[ "$status" == "running" && "$health" == "unhealthy" ]] || continue
+    count=$(health_count_recent "$name" restart "$since")
+    if [[ "$count" -ge "$max" ]]; then
+      if [[ "$(health_count_recent "$name" backoff "$since")" -eq 0 ]]; then
+        health_log_line "$name" backoff "$started" "restarts=${count} cap=${max} ${output}"
+        warn "${name} 재시작이 한 시간에 ${max}번을 넘었습니다. 더 시작하지 않습니다."
+      fi
+      continue
+    fi
+    info "${name} 이 unhealthy 입니다. 다시 시작합니다."
+    if docker restart --time 10 "$name" >/dev/null; then
+      health_log_line "$name" restart "$started" "$output"
+    else
+      health_log_line "$name" restart-failed "$started" "$output"
+      warn "${name} 재시작에 실패했습니다."
+    fi
+  done < <(health_targets)
+}
+
+cmd_health() {
+  local name line status health oom restarts started pct
+  ensure_resource_env
+  info "메모리 한도 webtop=${WEBTOP_MEM_LIMIT} nginx=${NGINX_MEM_LIMIT} certadmin=${CERTADMIN_MEM_LIMIT} shm=${WEBTOP_SHM_SIZE}"
+  pct=$(disk_free_pct "$ROOT" || true)
+  if [[ "$pct" =~ ^[0-9]+$ ]]; then
+    df -hP "$ROOT" | awk 'NR==2 { printf "디스크 %s 사용 %s 남음 %s\n", $6, $5, $4 }'
+    if [[ "$pct" -lt 15 ]]; then
+      warn "$(disk_low_message "$pct")"
+    else
+      info "디스크 여유 ${pct}%"
+    fi
+  fi
+  if ! have docker; then
+    err "docker 가 없습니다."
+    return 1
+  fi
+  info "사용량"
+  docker stats --no-stream --format '{{.Name}} cpu={{.CPUPerc}} mem={{.MemUsage}}' webtop webtop-nginx webtop-certadmin 2>/dev/null || true
+  while IFS= read -r name; do
+    line=$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.OOMKilled}}|{{.RestartCount}}|{{.State.StartedAt}}' "$name" 2>/dev/null || true)
+    if [[ -z "$line" ]]; then
+      info "${name}: 없음"
+      continue
+    fi
+    IFS='|' read -r status health oom restarts started <<<"$line"
+    info "${name}: 상태=${status} health=${health} 재시작=${restarts} 시작=${started} OOMKilled=${oom}"
+    if [[ "$health" == "none" ]]; then
+      info "${name}: healthcheck 가 없습니다. 스택을 다시 만들면 적용됩니다."
+    fi
+    if [[ "$oom" == "true" ]]; then
+      warn "${name}: OOMKilled"
+    fi
+  done < <(health_targets)
+}
+
+prune_repo_ours() {
+  case "$1" in
+    ghcr.io/krsuhjunho/webtop|webtop-nginx|webtop-certadmin) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+prune_keep_id() {
+  local id=$1 file
+  file=$2
+  [[ -n "$id" ]] || return 1
+  grep -Fqx "$id" "$file"
+}
+
+prune_collect() {
+  local id repo tag rest line cid label project service keep_file used_file ours
+  keep_file=$(mktemp)
+  used_file=$(mktemp)
+  while IFS= read -r cid; do
+    [[ -n "$cid" ]] || continue
+    id=$(docker inspect -f '{{.Image}}' "$cid" 2>/dev/null || true)
+    [[ -n "$id" ]] && printf '%s\n' "$id" >>"$used_file"
+  done < <(docker ps -aq)
+  for rest in "ghcr.io/krsuhjunho/webtop:$(image_tag_for_update)" webtop-nginx:local webtop-certadmin:local; do
+    id=$(docker image inspect -f '{{.Id}}' "$rest" 2>/dev/null || true)
+    [[ -n "$id" ]] && printf '%s\n' "$id" >>"$keep_file"
+  done
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    id=${line%% *}
+    rest=${line#* }
+    repo=${rest%% *}
+    tag=${rest#* }
+    ours=0
+    if prune_repo_ours "$repo"; then
+      ours=1
+    elif [[ "$repo" == "<none>" ]]; then
+      label=$(docker image inspect -f '{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}' "$id" 2>/dev/null || true)
+      project=${label%%|*}
+      service=${label#*|}
+      if [[ "$project" == "webtop" && ( "$service" == "nginx" || "$service" == "certadmin" || "$service" == "webtop" ) ]]; then
+        ours=1
+      fi
+    fi
+    [[ "$ours" -eq 1 ]] || continue
+    if prune_keep_id "$id" "$used_file" || prune_keep_id "$id" "$keep_file"; then
+      continue
+    fi
+    printf '%s %s:%s\n' "$id" "$repo" "$tag"
+  done < <(docker image ls -a --no-trunc --format '{{.ID}} {{.Repository}} {{.Tag}}')
+  rm -f "$keep_file" "$used_file"
+}
+
+prune_apply_lines() {
+  local line id seen=""
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    id=${line%% *}
+    [[ " $seen " == *" $id "* ]] && continue
+    seen="$seen $id"
+    if docker rmi "$id" >/dev/null; then
+      ok "지웠습니다: ${line}"
+    else
+      warn "지우지 못했습니다: ${line}"
+    fi
+  done
+}
+
+image_prune_enabled() {
+  local value
+  [[ "$OPT_PRUNE" -eq 1 ]] && return 0
+  value=$(env_get UPDATE_PRUNE)
+  [[ "$value" == "1" ]] && return 0
+  value=$(env_get IMAGE_PRUNE)
+  value=${value:-on}
+  value=${value,,}
+  case "$value" in
+    on|1|true|yes) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+prune_run() {
+  local mode=$1 lines
+  if ! have docker; then
+    err "docker 가 없습니다."
+    return 1
+  fi
+  lines=$(prune_collect)
+  if [[ -z "$lines" ]]; then
+    ok "지울 우리 이미지가 없습니다."
+    return 2
+  fi
+  info "지울 이미지:"
+  printf '%s\n' "$lines"
+  [[ "$mode" == "apply" ]] || return 0
+  printf '%s\n' "$lines" | prune_apply_lines
+}
+
+maybe_prune_after_update() {
+  image_prune_enabled || return 0
+  prune_run apply || true
+}
+
+cmd_prune() {
+  local answer rc
+  if [[ -t 0 && -t 1 ]]; then
+    NONINTERACTIVE=0
+  fi
+  if [[ "$OPT_YES" -eq 1 ]]; then
+    prune_run apply
+    rc=$?
+    [[ "$rc" -eq 2 ]] && return 0
+    return "$rc"
+  fi
+  prune_run preview
+  rc=$?
+  if [[ "$rc" -eq 2 ]]; then
+    return 0
+  fi
+  [[ "$rc" -eq 0 ]] || return "$rc"
+  if [[ "$NONINTERACTIVE" -eq 1 || ! -t 0 ]]; then
+    info "미리보기입니다. 지우려면 --yes 를 붙이세요."
+    return 0
+  fi
+  answer=$(prompt "이 이미지를 지울까요? (y/N)" "N")
+  [[ "$answer" == "y" || "$answer" == "Y" ]] || { info "취소했습니다."; return 0; }
+  prune_run apply
+  rc=$?
+  [[ "$rc" -eq 2 ]] && return 0
+  return "$rc"
 }
 
 cmd_update() {
@@ -3783,14 +4141,7 @@ cmd_update() {
   fi
   compose pull
   compose up -d --build
-  if [[ "$OPT_PRUNE" -eq 1 || "$(env_get UPDATE_PRUNE)" == "1" ]]; then
-    prune_old_images
-  elif [[ "$NONINTERACTIVE" -eq 0 ]]; then
-    answer=$(prompt "이전 dangling 이미지를 지울까요? (y/N)" "N")
-    if [[ "$answer" == "y" || "$answer" == "Y" ]]; then
-      prune_old_images
-    fi
-  fi
+  maybe_prune_after_update
   show_access_url
 }
 
@@ -3877,7 +4228,7 @@ cmd_cron_status() {
   local line found=0
   info "UPDATE_MODE=$(env_get UPDATE_MODE)"
   while IFS= read -r line; do
-    [[ "$line" == *'webtop.sh auto-update'* || "$line" == "$cron_marker" ]] || continue
+    [[ "$line" == *'webtop.sh auto-update'* || "$line" == *'webtop.sh health-watch'* || "$line" == *'webtop.sh logs rotate'* || "$line" == "$cron_marker" ]] || continue
     info "$line"
     found=1
   done < <(read_crontab)
@@ -3897,6 +4248,7 @@ cmd_cron_remove() {
     $0 == "# webtop-managed" { skip = 1; next }
     /webtop\.sh auto-update/ { next }
     /webtop\.sh logs rotate/ { next }
+    /webtop\.sh health-watch/ { next }
     { print }
   ' >"$tmp"
   write_crontab "$tmp"
@@ -3937,12 +4289,14 @@ cmd_cron_install() {
     $0 == "# webtop-managed" { skip = 1; next }
     /webtop\.sh auto-update/ { next }
     /webtop\.sh logs rotate/ { next }
+    /webtop\.sh health-watch/ { next }
     { print }
   ' >"$tmp"
   {
     printf '%s\n' "$cron_marker"
     cron_command_line "$schedule"
     logs_rotate_cron_line
+    health_watch_cron_line
   } >>"$tmp"
   write_crontab "$tmp"
   rm -f "$tmp"
@@ -4031,6 +4385,7 @@ menu_draw_group() {
  3) 접속 로그
  4) GeoIP 상태
  5) GeoIP IP 시험
+ 6) 헬스 상태
  0) 뒤로
 EOF
       ;;
@@ -4069,6 +4424,8 @@ EOF
  5) 주간 자동 확인
  6) 로그 로테이션
  7) 로그인 체크 설정
+ 8) 이미지 정리
+ 9) 헬스 감시 설치/해제
  0) 뒤로
 EOF
       ;;
@@ -4163,6 +4520,17 @@ menu_login_set_interval() {
   ok "LOGIN_CHECK_INTERVAL=${hours}"
 }
 
+menu_health_watch() {
+  local choice
+  cmd_cron_status || true
+  choice=$(prompt "1=헬스 감시 설치 2=제거 0=돌아가기" "0")
+  case "$choice" in
+    1) health_ensure_cron || true ;;
+    2) health_remove_cron || true ;;
+    *) info "돌아갑니다." ;;
+  esac
+}
+
 menu_login_settings() {
   local choice
   cmd_login_status || true
@@ -4186,6 +4554,7 @@ menu_run() {
     1.3) cmd_access || true ;;
     1.4) cmd_geo_status || true ;;
     1.5) cmd_geo_test || true ;;
+    1.6) cmd_health || true ;;
     2.1) cmd_start || true ;;
     2.2) menu_stop ;;
     2.3) cmd_restart || true ;;
@@ -4206,6 +4575,8 @@ menu_run() {
     4.5) cmd_cron_menu || true ;;
     4.6) logs_rotate || true ;;
     4.7) menu_login_settings ;;
+    4.8) cmd_prune || true ;;
+    4.9) menu_health_watch ;;
     5.1) cmd_precheck || true ;;
     5.2) cmd_env || true ;;
     5.3) cmd_install || true ;;
@@ -4380,6 +4751,9 @@ main() {
     motd) cmd_login_show ;;
     login-check) cmd_login_check ;;
     version|-v|--version) cmd_version ;;
+    health) cmd_health ;;
+    health-watch) cmd_health_watch ;;
+    prune) cmd_prune ;;
     __after-pull) cmd_after_pull ;;
     *)
       err "알 수 없는 명령: ${cmd}"
