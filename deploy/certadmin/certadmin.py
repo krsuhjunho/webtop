@@ -658,6 +658,21 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.reply(200, dashboard.update_poll_json(), "application/json; charset=utf-8")
             return
+        if path == "/admin/actions":
+            if not self.admin_ok():
+                return
+            token = secrets.token_urlsafe(32)
+            self.reply(
+                200,
+                dashboard.page_actions(token),
+                extra=[("Set-Cookie", f"csrf_action={token}; HttpOnly; Secure; SameSite=Strict; Path=/admin")],
+            )
+            return
+        if path == "/admin/actions/poll":
+            if not self.admin_ok():
+                return
+            self.reply(200, dashboard.update_poll_json(), "application/json; charset=utf-8")
+            return
         if path == "/admin/certs":
             self.admin_page()
             return
@@ -709,6 +724,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/admin/update":
             self.admin_update(form)
+            return
+        if path == "/admin/actions":
+            self.admin_action(form)
             return
         if path in ("/enroll", "/enroll/"):
             if not self.proxy_ok():
@@ -784,6 +802,23 @@ class Handler(BaseHTTPRequestHandler):
         result = dashboard.submit_update(self.admin_cn())
         audit("update_request", self.admin_cn(), "", result, self.client_ip(), self.country(), self.admin_cn())
         self.reply(200, dashboard.page_update(token, result), extra=[cookie])
+
+    def admin_action(self, form):
+        if not self.admin_ok():
+            return
+        if not self.csrf_ok(form, "csrf_action"):
+            self.reply(403, page("거부", "<p>CSRF 확인에 실패했습니다.</p>"))
+            return
+        token = secrets.token_urlsafe(32)
+        cookie = ("Set-Cookie", f"csrf_action={token}; HttpOnly; Secure; SameSite=Strict; Path=/admin")
+        action = form.get("action", "")
+        target = form.get("target", "")
+        if form.get("confirm") != "yes":
+            self.reply(200, dashboard.page_actions(token, "invalid"), extra=[cookie])
+            return
+        result = dashboard.submit_action(action, self.admin_cn(), target)
+        audit("admin_action", self.admin_cn(), "", result, self.client_ip(), self.country(), self.admin_cn())
+        self.reply(200, dashboard.page_actions(token, result), extra=[cookie])
 
     def admin_issue(self, form):
         if not self.admin_ok():

@@ -110,6 +110,7 @@ def nav():
         ("/admin/logs", "로그"),
         ("/admin/certs", "인증서"),
         ("/admin/update", "업데이트"),
+        ("/admin/actions", "작업"),
     )
     return "<nav>" + " ".join(f"<a href='{href}'>{esc(label)}</a>" for href, label in links) + "</nav>"
 
@@ -300,6 +301,8 @@ def update_poll_json():
     text = "\n".join(
         [
             f"상태 {state or '-'}",
+            f"작업 {run.get('action') or '-'}",
+            f"대상 {run.get('target') or '-'}",
             f"시작 {run.get('started') or '-'}",
             f"끝 {run.get('finished') or '-'}",
             f"이전 {run.get('before') or '-'}",
@@ -307,9 +310,19 @@ def update_poll_json():
             f"요청자 {run.get('cn') or '-'}",
             run.get("error") or "",
             *lines,
+            *preview_lines(),
         ]
     ).strip()
     return json.dumps({"state": state, "text": text}, ensure_ascii=False)
+
+
+def preview_lines():
+    path = os.path.join(ADMIN_DATA, "prune-preview.txt")
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return [redact_line(line) for line in deque(handle, maxlen=60)]
+    except OSError:
+        return []
 
 
 CN_RE = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
@@ -323,25 +336,100 @@ def safe_cn(cn):
     return "-"
 
 
-def request_path():
+REQUEST_FILES = {
+    "update": "update.request",
+    "restart": "restart.request",
+    "recreate": "recreate.request",
+    "prune-preview": "prune-preview.request",
+    "prune": "prune.request",
+}
+RESTART_TARGETS = ("webtop", "nginx", "certadmin", "filebrowser")
+
+
+def pending_request():
     os.makedirs(ADMIN_REQUESTS, exist_ok=True)
-    return os.path.join(ADMIN_REQUESTS, "update.request")
+    return any(os.path.exists(os.path.join(ADMIN_REQUESTS, name)) for name in REQUEST_FILES.values())
 
 
-def submit_update(cn):
+def submit_action(action, cn, target=""):
+    if action not in REQUEST_FILES:
+        return "invalid"
+    if action == "restart":
+        if target not in RESTART_TARGETS:
+            return "invalid"
+    elif target:
+        return "invalid"
     run = load_run() or {}
     if run.get("state") == "running":
         return "running"
-    path = request_path()
-    if os.path.exists(path):
+    if pending_request():
         return "pending"
     stamp = datetime.now(JST).strftime("%Y-%m-%dT%H:%M:%S%z")
-    body = f"action=update\nat={stamp}\ncn={safe_cn(cn)}\n"
+    lines = [f"action={action}", f"at={stamp}", f"cn={safe_cn(cn)}"]
+    if action == "restart":
+        lines.append(f"target={target}")
+    path = os.path.join(ADMIN_REQUESTS, REQUEST_FILES[action])
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as handle:
-        handle.write(body)
+        handle.write("\n".join(lines) + "\n")
     os.replace(tmp, path)
     return "queued"
+
+
+def submit_update(cn):
+    return submit_action("update", cn)
+
+
+def page_actions(token="", result=""):
+    run = load_run() or {}
+    state = run.get("state") or ""
+    notice = {
+        "queued": "요청을 남겼습니다. 호스트가 곧 실행합니다.",
+        "pending": "이미 대기 중인 요청이 있습니다.",
+        "running": "다른 작업이 실행 중입니다.",
+        "invalid": "확인에 실패했거나 대상이 올바르지 않습니다.",
+    }.get(result, "")
+    options = "".join(f"<option value='{esc(name)}'>{esc(name)}</option>" for name in RESTART_TARGETS)
+    blocked = state == "running" or result == "pending"
+    forms = ""
+    if not blocked:
+        forms = (
+            "<form method='post' action='/admin/actions'>"
+            f"<input type='hidden' name='csrf' value='{esc(token)}'>"
+            "<input type='hidden' name='action' value='restart'>"
+            f"<label>다시 시작할 컨테이너 <select name='target'>{options}</select></label>"
+            "<label><input type='checkbox' name='confirm' value='yes'> 이 컨테이너 재시작을 확인합니다</label>"
+            "<button>재시작 요청</button></form>"
+            "<form method='post' action='/admin/actions'>"
+            f"<input type='hidden' name='csrf' value='{esc(token)}'>"
+            "<input type='hidden' name='action' value='recreate'>"
+            "<p>스택을 중지한 뒤 다시 시작합니다. 접속이 끊깁니다.</p>"
+            "<label><input type='checkbox' name='confirm' value='yes'> 스택 재생성을 확인합니다</label>"
+            "<button>스택 재생성 요청</button></form>"
+            "<form method='post' action='/admin/actions'>"
+            f"<input type='hidden' name='csrf' value='{esc(token)}'>"
+            "<input type='hidden' name='action' value='prune-preview'>"
+            "<label><input type='checkbox' name='confirm' value='yes'> 지울 이미지 목록만 확인합니다</label>"
+            "<button>정리 미리보기</button></form>"
+            "<form method='post' action='/admin/actions'>"
+            f"<input type='hidden' name='csrf' value='{esc(token)}'>"
+            "<input type='hidden' name='action' value='prune'>"
+            "<p>우리 이미지 중 컨테이너가 쓰지 않는 것만 지웁니다.</p>"
+            "<label><input type='checkbox' name='confirm' value='yes'> 이미지 정리를 확인합니다</label>"
+            "<button>정리 실행</button></form>"
+        )
+    body = (
+        "<section class='card'><h2>호스트 작업</h2>"
+        "<p class='muted'>요청 파일만 남깁니다. 도커 소켓은 이 컨테이너에 없습니다.</p>"
+        f"<p>{esc(notice)}</p>{forms}"
+        "<pre id='run'></pre></section>"
+        "<script>function show(text){var el=document.getElementById('run');if(el)el.textContent=text||'';}"
+        "function poll(){fetch('/admin/actions/poll').then(function(r){return r.json()}).then(function(j){"
+        "show(j.text||'');if(j.state==='running'||j.state==='queued')setTimeout(poll,3000);})"
+        ".catch(function(){show('연결이 끊겼습니다. 다시 연결합니다.');setTimeout(poll,3000);});}"
+        "poll();</script>"
+    )
+    return shell("작업", body)
 
 
 def _safe_join(root, name):
@@ -791,12 +879,18 @@ def one_line(value):
     return (value or "").replace("\n", " ").replace("\r", "")[:160]
 
 
-def write_run_status(directory, state, started, finished, before, after, cn, error):
+def write_run_status(directory, state, started, finished, before, after, cn, error, action="", target=""):
     if state not in ("queued", "running", "success", "failed"):
         raise SystemExit("bad state")
     cn = safe_cn(cn)
+    if action not in ("", "update", "restart", "recreate", "prune-preview", "prune"):
+        action = "-"
+    if target not in ("", "webtop", "nginx", "certadmin", "filebrowser"):
+        target = "-"
     payload = {
         "state": state,
+        "action": action,
+        "target": target,
         "started": one_line(started),
         "finished": one_line(finished),
         "before": one_line(before),
@@ -814,7 +908,8 @@ def write_run_status(directory, state, started, finished, before, after, cn, err
     stamp = one_line(finished) or one_line(started) or "-"
     with open(os.path.join(directory, "update-run.log"), "a", encoding="utf-8") as handle:
         handle.write(
-            f"{stamp} state={state} cn={cn} before={payload['before']} after={payload['after']}\n"
+            f"{stamp} state={state} action={action} target={target or '-'} cn={cn} "
+            f"before={payload['before']} after={payload['after']}\n"
         )
 
 
@@ -826,7 +921,7 @@ def main(argv):
     if len(argv) == 5 and argv[1] == "--build-status":
         build_status(argv[2], argv[3], argv[4])
         return 0
-    if len(argv) == 10 and argv[1] == "--write-run-status":
+    if argv[1] == "--write-run-status" and len(argv) in (10, 12):
         write_run_status(*argv[2:])
         return 0
     sys.stderr.write("usage: dashboard.py --redact | --build-status DIR META ROWS | --write-run-status ...\n")
