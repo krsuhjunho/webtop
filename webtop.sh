@@ -80,6 +80,10 @@ OPT_PUID=""
 OPT_PGID=""
 OPT_TZ=""
 OPT_SERVICE=""
+OPT_FOLLOW=0
+OPT_ERRORS=0
+OPT_LINES=""
+OPT_SINCE=""
 OPT_HTTPS=""
 OPT_HTTP=""
 OPT_SCHEDULE=""
@@ -177,8 +181,11 @@ usage() {
   status                상태. 맨 위에 버전 한 줄
   version               스크립트, 변형, 실행 중 이미지, 캐시된 업데이트 상태
                         -v, --version 와 같음. --check 는 캐시를 새로 고칩니다
-  logs [서비스]         컨테이너 로그. 없으면 all
-                        webtop|nginx|geoipupdate|certadmin|filebrowser|all
+  logs|log [대상]       번호 메뉴 또는 지정한 로그
+                        1|all  2|webtop  3|access  4|error  5|certadmin
+                        6|filebrowser  7|update  8|login  9|errors
+                        nginx|geoipupdate 는 그 컨테이너 로그
+                        -f  -n N  --since 1h  --errors
   access                접속 로그 (access-log 와 같음)
   access-log [종류]     access|certadmin|update. 메뉴에서는 따라가기
   geo-status            GeoIP DB, 허용 국가, Nginx 네트워크 모드
@@ -213,6 +220,8 @@ usage() {
   --name-constraint 도메인|IP
                         새 CA 가 서명할 수 있는 이름. 반복 가능
   --service webtop|nginx|geoipupdate|certadmin|filebrowser|all
+  -f  --since 1h  -n N  --errors
+                        logs 전용. 실시간, 기간, 줄 수, 에러만
   geo-test 의 IP 는 명령 뒤에 그대로 적습니다
   --profile low-power|balanced|quality
   --variant selkies|kasm  기본은 selkies (:latest). kasm 은 XFCE (:kasm)
@@ -1552,7 +1561,9 @@ run_interruptible() {
 }
 
 show_container_logs() {
-  local svc=$1 name state follow=0
+  local svc=$1 name state follow=0 lines
+  local -a since_args=()
+  lines=${OPT_LINES:-$LOG_TAIL}
   name=$(service_container "$svc") || return 1
   inspect_container "$name"
   state=$?
@@ -1560,13 +1571,24 @@ show_container_logs() {
     explain_docker_failure "$name" "$state"
     return 1
   fi
-  if [[ "$NONINTERACTIVE" -eq 0 && -t 1 && "$state" -eq 0 ]]; then
+  if [[ "${LOGS_MODE_SET:-0}" -eq 1 ]]; then
+    follow=${OPT_FOLLOW:-0}
+  elif [[ "$OPT_FOLLOW" -eq 1 && "$state" -eq 0 ]]; then
+    follow=1
+  elif [[ "$NONINTERACTIVE" -eq 0 && -t 1 && "$state" -eq 0 ]]; then
     follow=1
   fi
-  if [[ "$follow" -eq 1 ]]; then
-    run_interruptible docker logs --tail "$LOG_TAIL" -f "$name"
+  if [[ -n "${OPT_SINCE:-}" ]]; then
+    since_args=(--since "$OPT_SINCE")
+  fi
+  if [[ "$follow" -eq 1 && "$state" -eq 0 ]]; then
+    run_interruptible docker logs --tail "$lines" "${since_args[@]}" -f "$name"
   else
-    docker logs --tail "$LOG_TAIL" "$name" || return 1
+    if [[ "${OPT_ERRORS:-0}" -eq 1 ]]; then
+      docker logs --tail "$lines" "${since_args[@]}" "$name" 2>&1 | logs_error_filter || true
+    else
+      docker logs --tail "$lines" "${since_args[@]}" "$name" || return 1
+    fi
     if [[ "$state" -eq 1 ]]; then
       explain_docker_failure "$name" 1
       return 1
@@ -1576,8 +1598,12 @@ show_container_logs() {
 }
 
 show_all_logs() {
-  local svc name state found=0 running=0 spec
-  local -a follow=()
+  local svc name state found=0 running=0 spec lines do_follow=0
+  local -a follow=() since_args=()
+  lines=${OPT_LINES:-$LOG_TAIL}
+  if [[ -n "${OPT_SINCE:-}" ]]; then
+    since_args=(--since "$OPT_SINCE")
+  fi
   for svc in webtop nginx geoipupdate certadmin filebrowser; do
     name=$(service_container "$svc")
     inspect_container "$name"
@@ -1595,7 +1621,11 @@ show_all_logs() {
       follow+=("${svc}|${name}")
     else
       info "[$svc] ${name} (중지됨)"
-      docker logs --tail "$LOG_TAIL" "$name" || true
+      if [[ "${OPT_ERRORS:-0}" -eq 1 ]]; then
+        docker logs --tail "$lines" "${since_args[@]}" "$name" 2>&1 | logs_error_filter || true
+      else
+        docker logs --tail "$lines" "${since_args[@]}" "$name" || true
+      fi
     fi
   done
   if [[ "$found" -eq 0 ]]; then
@@ -1603,10 +1633,19 @@ show_all_logs() {
     err "먼저 ./webtop.sh start 로 스택을 시작하세요."
     return 1
   fi
-  if [[ "$NONINTERACTIVE" -eq 1 || ! -t 1 || "$running" -eq 0 ]]; then
+  if [[ "${LOGS_MODE_SET:-0}" -eq 1 ]]; then
+    do_follow=${OPT_FOLLOW:-0}
+  elif [[ "$NONINTERACTIVE" -eq 0 && -t 1 && "$running" -eq 1 ]]; then
+    do_follow=1
+  fi
+  if [[ "$do_follow" -eq 0 || "$running" -eq 0 ]]; then
     for spec in "${follow[@]}"; do
       info "[${spec%%|*}] ${spec#*|}"
-      docker logs --tail "$LOG_TAIL" "${spec#*|}" || true
+      if [[ "${OPT_ERRORS:-0}" -eq 1 ]]; then
+        docker logs --tail "$lines" "${since_args[@]}" "${spec#*|}" 2>&1 | logs_error_filter || true
+      else
+        docker logs --tail "$lines" "${since_args[@]}" "${spec#*|}" || true
+      fi
     done
     if [[ "$running" -eq 0 ]]; then
       err "실행 중인 컨테이너가 없어 로그를 따라가지 않습니다."
@@ -1614,7 +1653,7 @@ show_all_logs() {
     fi
     return 0
   fi
-  info "최근 ${LOG_TAIL}줄부터 표시합니다. Ctrl+C 를 누르면 메뉴로 돌아갑니다."
+  info "최근 ${lines}줄부터 표시합니다. Ctrl+C 를 누르면 메뉴로 돌아갑니다."
   local interrupted=0 monitor=0 psvc pname
   local -a pids=()
   [[ $- == *m* ]] && monitor=1
@@ -1623,7 +1662,7 @@ show_all_logs() {
   for spec in "${follow[@]}"; do
     psvc=${spec%%|*}
     pname=${spec#*|}
-    docker logs --tail "$LOG_TAIL" -f "$pname" 2>&1 | awk -v p="[${psvc}] " '{ print p $0; fflush() }' &
+    docker logs --tail "$lines" "${since_args[@]}" -f "$pname" 2>&1 | awk -v p="[${psvc}] " '{ print p $0; fflush() }' &
     pids+=("$!")
   done
   while [[ "$interrupted" -eq 0 ]]; do
@@ -1739,7 +1778,7 @@ _webtop_complete() {
   local cur
   cur="\${COMP_WORDS[COMP_CWORD]}"
   if [[ \${COMP_CWORD} -eq 1 ]]; then
-    COMPREPLY=( \$(compgen -W "precheck env ca server client enroll list revoke start stop restart status logs access access-log geo-status geo-test profile variant filebrowser self-update upgrade update check-update auto-update cron-install cron-remove cron-status install link motd login-check version" -- "\$cur") )
+    COMPREPLY=( \$(compgen -W "precheck env ca server client enroll list revoke start stop restart status logs log access access-log geo-status geo-test profile variant filebrowser self-update upgrade update check-update auto-update cron-install cron-remove cron-status install link motd login-check version" -- "\$cur") )
   fi
 }
 complete -F _webtop_complete ${name}
@@ -1873,41 +1912,393 @@ cmd_profile() {
   fi
 }
 
-cmd_logs() {
-  local svc=${OPT_SERVICE:-}
-  have docker || { err "docker 가 없습니다."; return 1; }
-  if [[ -z "$svc" ]]; then
-    if [[ "$NONINTERACTIVE" -eq 1 ]]; then
-      svc=all
-    else
-      svc=$(ask_tty "서비스 (webtop/nginx/geoipupdate/certadmin/all)" "nginx")
-    fi
+logs_error_filter() {
+  grep -E -i 'error|warn|crit|status=[45][0-9]{2}' || true
+}
+
+logs_have_menu() {
+  [[ -n "${OPT_LINES:-}" || "${OPT_FOLLOW:-0}" -eq 1 || -n "${OPT_SINCE:-}" || "${OPT_ERRORS:-0}" -eq 1 ]] && return 1
+  if [[ "$NONINTERACTIVE" -eq 0 ]]; then
+    return 0
   fi
-  case "$svc" in
-    webtop|nginx|geoipupdate|certadmin|filebrowser) show_container_logs "$svc" ;;
-    all) show_all_logs ;;
+  [[ -t 0 && -t 1 ]]
+}
+
+logs_style() {
+  LOGS_DIM=""
+  LOGS_TITLE=""
+  LOGS_RESET=""
+  if [[ -t 1 ]] && have tput; then
+    LOGS_DIM=$(tput dim 2>/dev/null || true)
+    LOGS_TITLE=$(tput setaf 6 2>/dev/null || true)
+    LOGS_RESET=$(tput sgr0 2>/dev/null || true)
+  fi
+}
+
+logs_filebrowser_ready() {
+  filebrowser_enabled || return 1
+  local name state
+  name=$(service_container filebrowser) || return 1
+  inspect_container "$name"
+  state=$?
+  [[ "$state" -eq 0 ]]
+}
+
+logs_read_choice() {
+  local prompt=$1 max=$2 reply
+  while true; do
+    printf '%s' "$prompt" >&2
+    IFS= read -r reply || return 1
+    reply=${reply//[[:space:]]/}
+    [[ -z "$reply" ]] && continue
+    if [[ "$reply" == "q" || "$reply" == "Q" ]]; then
+      printf 'q'
+      return 0
+    fi
+    if [[ "$reply" =~ ^[0-9]+$ && "$reply" -le "$max" ]]; then
+      printf '%s' "$reply"
+      return 0
+    fi
+    err "번호를 다시 입력하세요."
+  done
+}
+
+logs_tail_formatted() {
+  local kind=$1 path=$2 lines=$3 line
+  if [[ "${OPT_ERRORS:-0}" -eq 1 ]]; then
+    while IFS= read -r line; do
+      case "$kind" in
+        access|nginx) format_access_line "$line" ;;
+        certadmin|audit) format_certadmin_line "$line" ;;
+        *) printf '%s\n' "$line" ;;
+      esac
+    done < <(tail -n "$lines" "$path" | logs_error_filter)
+    return 0
+  fi
+  while IFS= read -r line; do
+    case "$kind" in
+      access|nginx) format_access_line "$line" ;;
+      certadmin|audit) format_certadmin_line "$line" ;;
+      *) printf '%s\n' "$line" ;;
+    esac
+  done < <(tail -n "$lines" "$path")
+}
+
+logs_follow_formatted() {
+  local kind=$1 path=$2 lines=$3 line interrupted=0
+  info "최근 ${lines}줄부터 표시합니다. Ctrl+C 를 누르면 메뉴로 돌아갑니다."
+  trap 'interrupted=1' INT
+  tail -n "$lines" -f "$path" | while IFS= read -r line; do
+    case "$kind" in
+      access|nginx) format_access_line "$line" ;;
+      certadmin|audit) format_certadmin_line "$line" ;;
+      *) printf '%s\n' "$line" ;;
+    esac
+  done || true
+  trap on_int INT
+  [[ "$interrupted" -eq 1 ]] && printf '\n'
+  return 0
+}
+
+logs_since_epoch() {
+  local spec=$1
+  if [[ "$spec" =~ ^([0-9]+)h$ ]]; then
+    date -d "${BASH_REMATCH[1]} hours ago" +%s
+    return 0
+  fi
+  if [[ "$spec" =~ ^([0-9]+)m$ ]]; then
+    date -d "${BASH_REMATCH[1]} minutes ago" +%s
+    return 0
+  fi
+  date -d "$spec ago" +%s
+}
+
+logs_since_formatted() {
+  local kind=$1 path=$2 spec=$3 lines=$4 cutoff line stamp epoch shown=0
+  cutoff=$(logs_since_epoch "$spec" 2>/dev/null || true)
+  if [[ -z "$cutoff" ]]; then
+    err "기간을 해석하지 못했습니다: ${spec}"
+    return 1
+  fi
+  while IFS= read -r line; do
+    stamp=${line%% *}
+    epoch=$(date -d "$stamp" +%s 2>/dev/null || true)
+    if [[ -n "$epoch" && "$epoch" -lt "$cutoff" ]]; then
+      continue
+    fi
+    case "$kind" in
+      access|nginx) format_access_line "$line" ;;
+      certadmin|audit) format_certadmin_line "$line" ;;
+      *) printf '%s\n' "$line" ;;
+    esac
+    shown=1
+  done < <(tail -n "$lines" "$path")
+  if [[ "$shown" -eq 0 ]]; then
+    info "그 기간의 줄이 없습니다."
+  fi
+}
+
+logs_open_less() {
+  local path=$1
+  if have less; then
+    less -R "$path" || true
+    return 0
+  fi
+  warn "less 가 없습니다. 최근 줄만 보여 줍니다."
+  return 1
+}
+
+logs_view_file() {
+  local kind=$1 path=$2 mode=${3:-} lines
+  lines=${OPT_LINES:-$LOG_TAIL}
+  if [[ ! -e "$path" ]]; then
+    err "로그 파일이 없습니다: ${path}"
+    return 1
+  fi
+  if [[ ! -s "$path" ]]; then
+    warn "로그 파일이 비어 있습니다: ${path}"
+  fi
+  case "$mode" in
+    follow) logs_follow_formatted "$kind" "$path" "$lines" ;;
+    hour) logs_since_formatted "$kind" "$path" "${OPT_SINCE:-1h}" "$lines" ;;
+    less)
+      logs_open_less "$path" || logs_tail_formatted "$kind" "$path" "$lines"
+      ;;
+    *) logs_tail_formatted "$kind" "$path" "$lines" ;;
+  esac
+}
+
+logs_view_container() {
+  local svc=$1 mode=${2:-}
+  have docker || { err "docker 가 없습니다."; return 1; }
+  if [[ -n "$mode" ]]; then
+    LOGS_MODE_SET=1
+    case "$mode" in
+      follow) OPT_FOLLOW=1 ;;
+      hour) OPT_FOLLOW=0; OPT_SINCE=${OPT_SINCE:-1h} ;;
+      less)
+        local name lines
+        lines=${OPT_LINES:-$LOG_TAIL}
+        name=$(service_container "$svc") || return 1
+        info "파일: ${name}"
+        if logs_open_less <(docker logs --tail "$lines" "$name" 2>&1); then
+          return 0
+        fi
+        OPT_FOLLOW=0
+        ;;
+      *) OPT_FOLLOW=0 ;;
+    esac
+  fi
+  show_container_logs "$svc"
+}
+
+logs_view_all() {
+  local mode=${1:-}
+  have docker || { err "docker 가 없습니다."; return 1; }
+  if [[ -n "$mode" ]]; then
+    LOGS_MODE_SET=1
+    case "$mode" in
+      follow) OPT_FOLLOW=1 ;;
+      hour) OPT_FOLLOW=0; OPT_SINCE=${OPT_SINCE:-1h} ;;
+      less) OPT_FOLLOW=0 ;;
+      *) OPT_FOLLOW=0 ;;
+    esac
+  fi
+  show_all_logs
+}
+
+logs_view_filebrowser() {
+  local mode=${1:-}
+  if ! filebrowser_enabled; then
+    err "파일 브라우저가 꺼져 있습니다. ./webtop.sh filebrowser on"
+    return 1
+  fi
+  if ! logs_filebrowser_ready; then
+    err "webtop-filebrowser 가 실행 중이 아닙니다."
+    return 1
+  fi
+  logs_view_container filebrowser "$mode"
+}
+
+logs_show_errors() {
+  local lines path prev_errors
+  lines=${OPT_LINES:-$LOG_TAIL}
+  prev_errors=${OPT_ERRORS:-0}
+  info "에러와 HTTP 4xx/5xx 만 최근 ${lines}줄에서 모읍니다."
+  OPT_ERRORS=1
+  if [[ -f "$ACCESS_LOG" ]]; then
+    info "nginx access.log"
+    logs_tail_formatted access "$ACCESS_LOG" "$lines"
+  fi
+  path="${WEBTOP_NGINX_ERROR_LOG:-$ROOT/deploy/logs/error.log}"
+  if [[ -f "$path" ]]; then
+    info "nginx error.log"
+    logs_tail_formatted error "$path" "$lines"
+  fi
+  if [[ -f "$CERTADMIN_LOG" ]]; then
+    info "certadmin"
+    logs_tail_formatted certadmin "$CERTADMIN_LOG" "$lines"
+  fi
+  if [[ -f "$UPDATE_LOG" ]]; then
+    info "update"
+    logs_tail_formatted update "$UPDATE_LOG" "$lines"
+  fi
+  if have docker; then
+    LOGS_MODE_SET=1
+    OPT_FOLLOW=0
+    show_all_logs || true
+    LOGS_MODE_SET=0
+  fi
+  OPT_ERRORS=$prev_errors
+}
+
+logs_dispatch() {
+  local spec=$1 mode=${2:-}
+  case "$spec" in
+    1|all|summary) logs_view_all "$mode" ;;
+    2|webtop|kasm) logs_view_container webtop "$mode" ;;
+    3|access) logs_view_file access "$ACCESS_LOG" "$mode" ;;
+    4|error|nginx-error) logs_view_file error "${WEBTOP_NGINX_ERROR_LOG:-$ROOT/deploy/logs/error.log}" "$mode" ;;
+    5|certadmin) logs_view_file certadmin "$CERTADMIN_LOG" "$mode" ;;
+    6|filebrowser) logs_view_filebrowser "$mode" ;;
+    7|update|cron) logs_view_file update "$UPDATE_LOG" "$mode" ;;
+    8|login|login-check) logs_view_file login "$(login_cache_file)" "$mode" ;;
+    9|errors) logs_show_errors "$mode" ;;
+    nginx|geoipupdate) logs_view_container "$spec" "$mode" ;;
     *)
-      err "서비스는 webtop, nginx, geoipupdate, certadmin, filebrowser, all 중 하나여야 합니다."
+      err "로그 대상은 1-9, all, webtop, nginx, access, error, certadmin, filebrowser, update, login, errors 입니다."
       return 1
       ;;
   esac
 }
 
+logs_draw_sources() {
+  local variant
+  logs_style
+  variant=$(version_variant 2>/dev/null || true)
+  variant=${variant:-selkies}
+  printf '\n%s로그%s\n' "$LOGS_TITLE" "$LOGS_RESET"
+  printf ' 1) 전체 컨테이너 요약\n'
+  printf ' 2) webtop 컨테이너 (%s)\n' "$variant"
+  printf ' 3) nginx access.log\n'
+  printf ' 4) nginx error.log\n'
+  printf ' 5) certadmin\n'
+  if logs_filebrowser_ready; then
+    printf ' 6) filebrowser\n'
+  else
+    printf ' %s6) filebrowser (실행 중이 아님)%s\n' "$LOGS_DIM" "$LOGS_RESET"
+  fi
+  printf ' 7) self-update / cron 로그\n'
+  printf ' 8) login-check 캐시\n'
+  printf ' 9) 에러만 모아보기\n'
+  printf ' 0) 종료\n'
+}
+
+logs_draw_modes() {
+  printf '\n보기\n'
+  printf ' 1) 최근 100줄\n'
+  printf ' 2) 실시간 follow\n'
+  printf ' 3) 최근 1시간\n'
+  if have less; then
+    printf ' 4) less 로 열기\n'
+  else
+    logs_style
+    printf ' %s4) less 로 열기 (less 없음)%s\n' "$LOGS_DIM" "$LOGS_RESET"
+  fi
+  printf ' 0) 뒤로\n'
+}
+
+logs_mode_name() {
+  case "$1" in
+    1) printf 'tail' ;;
+    2) printf 'follow' ;;
+    3) printf 'hour' ;;
+    4) printf 'less' ;;
+    *) return 1 ;;
+  esac
+}
+
+logs_interactive_menu() {
+  local choice mode_choice mode
+  while true; do
+    logs_draw_sources
+    choice=$(logs_read_choice "번호: " 9) || return 0
+    case "$choice" in
+      q|0) return 0 ;;
+    esac
+    if [[ "$choice" == "6" ]] && ! logs_filebrowser_ready; then
+      err "filebrowser 가 실행 중이 아닙니다."
+      continue
+    fi
+    logs_draw_modes
+    mode_choice=$(logs_read_choice "보기: " 4) || return 0
+    [[ "$mode_choice" == "q" || "$mode_choice" == "0" ]] && continue
+    if [[ "$mode_choice" == "4" ]] && ! have less; then
+      warn "less 가 없습니다. 최근 100줄을 보여 줍니다."
+      mode_choice=1
+    fi
+    mode=$(logs_mode_name "$mode_choice") || continue
+    LOGS_MODE_SET=1
+    OPT_FOLLOW=0
+    logs_dispatch "$choice" "$mode" || true
+    LOGS_MODE_SET=0
+    OPT_FOLLOW=0
+    OPT_SINCE=""
+    OPT_ERRORS=0
+    if [[ "$mode" != "follow" && "$mode" != "less" ]]; then
+      printf 'Enter 또는 q 로 로그 메뉴로 돌아갑니다. '
+      IFS= read -r choice || true
+    fi
+  done
+}
+
+cmd_logs() {
+  local svc=${OPT_SERVICE:-}
+  if [[ -n "${OPT_LINES:-}" && ! "$OPT_LINES" =~ ^[0-9]+$ ]]; then
+    err "-n 뒤에는 숫자를 적으세요."
+    return 1
+  fi
+  if [[ -z "$svc" ]]; then
+    if [[ "${OPT_ERRORS:-0}" -eq 1 ]]; then
+      logs_show_errors
+      return $?
+    fi
+    if logs_have_menu; then
+      logs_interactive_menu
+      return $?
+    fi
+    svc=all
+  fi
+  logs_dispatch "$svc"
+}
+
+logs_time_jst() {
+  local raw=$1 out
+  out=$(TZ=Asia/Tokyo date -d "$raw" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)
+  if [[ -n "$out" ]]; then
+    printf '%s' "$out"
+  else
+    printf '%s' "$raw"
+  fi
+}
+
 format_access_line() {
-  local line=$1 time country cn status method uri
+  local line=$1 time country cn status method uri ip upstream
   time=${line%% *}
-  country="-"; cn="-"; status="-"; method="-"; uri="-"
+  country="-"; cn="-"; status="-"; method="-"; uri="-"; ip="-"; upstream="-"
   [[ "$line" =~ country=\"([^\"]*)\" ]] && country=${BASH_REMATCH[1]}
   [[ "$line" =~ cn=\"([^\"]*)\" ]] && cn=${BASH_REMATCH[1]}
   [[ "$line" =~ status=([0-9]+) ]] && status=${BASH_REMATCH[1]}
   [[ "$line" =~ method=([A-Z]+) ]] && method=${BASH_REMATCH[1]}
   [[ "$line" =~ uri=\"([^\"]*)\" ]] && uri=${BASH_REMATCH[1]}
+  [[ "$line" =~ client=([^[:space:]]+) ]] && ip=${BASH_REMATCH[1]}
+  [[ "$line" =~ upstream_time=([0-9.]+) ]] && upstream=${BASH_REMATCH[1]}
   if [[ "$status" == "-" ]]; then
     printf '%s\n' "$line"
     return 0
   fi
-  printf '%s  country=%s  cn=%s  %s %s  status=%s\n' \
-    "$time" "$country" "$cn" "$method" "$uri" "$status"
+  printf '%s  ip=%s  country=%s  cn=%s  %s %s  status=%s  upstream=%s\n' \
+    "$(logs_time_jst "$time")" "$ip" "$country" "$cn" "$method" "$uri" "$status" "$upstream"
 }
 
 format_certadmin_line() {
@@ -3255,6 +3646,10 @@ parse_opts() {
       --http-port) OPT_HTTP=$2; OPT_HTTP_SET=1; shift 2 ;;
       --schedule) OPT_SCHEDULE=$2; shift 2 ;;
       --mode) OPT_MODE=$2; shift 2 ;;
+      -f|--follow) OPT_FOLLOW=1; shift ;;
+      -n) OPT_LINES=$2; shift 2 ;;
+      --since) OPT_SINCE=$2; shift 2 ;;
+      --errors) OPT_ERRORS=1; shift ;;
       --yes) OPT_YES=1; shift ;;
       --stash) OPT_STASH=1; shift ;;
       --check) OPT_CHECK=1; shift ;;
@@ -3318,7 +3713,7 @@ main() {
     stop|down) cmd_stop ;;
     restart) cmd_restart ;;
     status|ps) cmd_status ;;
-    logs)
+    logs|log)
       OPT_SERVICE=${OPT_SERVICE:-$OPT_NAME}
       OPT_NAME=""
       cmd_logs
