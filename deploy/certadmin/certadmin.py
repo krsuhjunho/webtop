@@ -646,7 +646,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/admin/update":
             if not self.admin_ok():
                 return
-            self.reply(200, dashboard.page_update())
+            token = secrets.token_urlsafe(32)
+            self.reply(
+                200,
+                dashboard.page_update(token),
+                extra=[("Set-Cookie", f"csrf_update={token}; HttpOnly; Secure; SameSite=Strict; Path=/admin")],
+            )
+            return
+        if path == "/admin/update/poll":
+            if not self.admin_ok():
+                return
+            self.reply(200, dashboard.update_poll_json(), "application/json; charset=utf-8")
             return
         if path == "/admin/certs":
             self.admin_page()
@@ -696,6 +706,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/admin/enroll":
             self.admin_enroll(form)
+            return
+        if path == "/admin/update":
+            self.admin_update(form)
             return
         if path in ("/enroll", "/enroll/"):
             if not self.proxy_ok():
@@ -756,6 +769,21 @@ class Handler(BaseHTTPRequestHandler):
             page("인증서 관리", body),
             extra=[("Set-Cookie", f"csrf_admin={token}; HttpOnly; Secure; SameSite=Strict; Path=/admin")],
         )
+
+    def admin_update(self, form):
+        if not self.admin_ok():
+            return
+        if not self.csrf_ok(form, "csrf_update"):
+            self.reply(403, page("거부", "<p>CSRF 확인에 실패했습니다.</p>"))
+            return
+        token = secrets.token_urlsafe(32)
+        cookie = ("Set-Cookie", f"csrf_update={token}; HttpOnly; Secure; SameSite=Strict; Path=/admin")
+        if form.get("confirm") != "yes":
+            self.reply(200, dashboard.page_update(token, "invalid"), extra=[cookie])
+            return
+        result = dashboard.submit_update(self.admin_cn())
+        audit("update_request", self.admin_cn(), "", result, self.client_ip(), self.country(), self.admin_cn())
+        self.reply(200, dashboard.page_update(token, result), extra=[cookie])
 
     def admin_issue(self, form):
         if not self.admin_ok():

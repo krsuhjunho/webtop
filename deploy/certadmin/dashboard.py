@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 ADMIN_DATA = os.environ.get("ADMIN_DATA", "/admin-data")
 LOG_DIR = os.environ.get("ADMIN_LOG_DIR", "/logs")
+ADMIN_REQUESTS = os.environ.get("ADMIN_REQUESTS", "/admin-requests")
 LINE_CAP = 200
 TAIL_CAP = 80
 SCAN_CAP = 30000
@@ -118,17 +119,60 @@ def shell(title, body):
         "<!DOCTYPE html><html lang='ko'><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width, initial-scale=1'>"
         f"<title>{esc(title)}</title><style>"
-        "body{font-family:sans-serif;margin:0 auto;padding:1rem;max-width:52rem;line-height:1.45}"
-        "nav a{display:inline-block;margin:0 .6rem .6rem 0}"
+        ":root{--bg:#0f1419;--card:#1a2332;--text:#e7ecf3;--muted:#9aa7b8;--line:#2c3a4d;"
+        "--ok:#3dd68c;--warn:#f5c451;--bad:#ff6b6b;--down:#8b97a8}"
+        "body{background:var(--bg);color:var(--text);font-family:sans-serif;margin:0 auto;"
+        "padding:1rem;max-width:56rem;line-height:1.45}"
+        "nav{display:flex;flex-wrap:wrap;gap:.4rem;margin:.4rem 0 1rem}"
+        "nav a{color:var(--text);text-decoration:none;background:var(--card);border:1px solid var(--line);"
+        "border-radius:999px;padding:.45rem .75rem}"
+        "h1,h2{margin:.2rem 0 .6rem}h2{font-size:1.05rem}"
+        ".card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:1rem;margin:0 0 1rem}"
+        ".muted{color:var(--muted)}.warn{color:var(--warn);font-weight:700}"
+        ".badge{display:inline-block;border-radius:999px;padding:.1rem .55rem;font-size:.85rem}"
+        ".badge.healthy{background:#143d2c;color:var(--ok)}"
+        ".badge.starting{background:#3d3414;color:var(--warn)}"
+        ".badge.unhealthy{background:#3d1418;color:var(--bad)}"
+        ".badge.down{background:#2a313b;color:var(--down)}"
+        ".table-wrap{overflow:auto;max-height:70vh}"
         "table{width:100%;border-collapse:collapse}"
-        "td,th{border-bottom:1px solid #ddd;padding:.35rem;text-align:left;vertical-align:top}"
+        "td,th{border-bottom:1px solid var(--line);padding:.4rem;text-align:left;vertical-align:top}"
+        "table.log{font-family:ui-monospace,monospace;font-size:.85rem}"
+        "table.log th{position:sticky;top:0;background:#243044}"
+        "table.log td{white-space:pre-wrap;word-break:break-word}"
         "pre,code{font-family:ui-monospace,monospace}"
-        "pre{white-space:pre-wrap;word-break:break-word;background:#f6f6f6;padding:.6rem;max-height:70vh;overflow:auto}"
-        ".warn{color:#8a4b00;font-weight:700}"
-        "form label{display:block;margin:.4rem 0}"
-        "input,select,button{font:inherit;max-width:100%}"
+        "pre{white-space:pre-wrap;word-break:break-word;background:#121a24;padding:.6rem;max-height:40vh;overflow:auto}"
+        "input,select,button{font:inherit;max-width:100%;background:#121a24;color:var(--text);"
+        "border:1px solid var(--line);border-radius:8px;padding:.35rem .5rem}"
+        "button{background:#24406a;cursor:pointer}"
+        "form label{display:block;margin:.45rem 0}"
+        "@media(max-width:640px){nav{flex-direction:column}h1{font-size:1.3rem}}"
         "</style><body>"
         f"<h1>{esc(title)}</h1>{nav()}{body}</body></html>"
+    )
+
+
+def badge(health, status):
+    key = (health or "").lower()
+    labels = {"healthy": "정상", "starting": "시작 중", "unhealthy": "비정상"}
+    if key in labels:
+        return f"<span class='badge {key}'>{labels[key]}</span>"
+    if (status or "").lower() == "running":
+        return "<span class='badge healthy'>실행</span>"
+    return "<span class='badge down'>중지</span>"
+
+
+def log_table(lines):
+    rows = []
+    for index, line in enumerate(lines, 1):
+        rows.append(f"<tr><td>{index}</td><td>{esc(line)}</td></tr>")
+    if not rows:
+        rows.append("<tr><td></td><td class='muted'>줄 없음</td></tr>")
+    return (
+        "<div class='table-wrap'><table class='log'><thead><tr><th>#</th><th>내용</th></tr></thead>"
+        "<tbody id='logbody'>"
+        + "".join(rows)
+        + "</tbody></table></div>"
     )
 
 
@@ -161,7 +205,7 @@ def page_status():
         rows.append(
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
                 esc(item.get("name")),
-                esc(item.get("health") or item.get("status")),
+                badge(item.get("health"), item.get("status")),
                 esc(item.get("cpu")),
                 esc(item.get("mem")),
                 esc(item.get("restarts")),
@@ -170,37 +214,134 @@ def page_status():
             )
         )
     table = (
-        "<table><tr><th>컨테이너</th><th>헬스</th><th>CPU</th><th>메모리</th><th>재시작</th><th>OOM</th><th>시작</th></tr>"
+        "<div class='table-wrap'><table><thead><tr><th>컨테이너</th><th>헬스</th><th>CPU</th><th>메모리</th>"
+        "<th>재시작</th><th>OOM</th><th>시작</th></tr></thead><tbody>"
         + "".join(rows)
-        + "</table>"
+        + "</tbody></table></div>"
     )
     events = data.get("events") or []
     event_text = "\n".join(redact_line(str(line)) for line in events[-30:])
     limits = data.get("limits") or {}
     limit_text = " ".join(f"{esc(key)}={esc(value)}" for key, value in limits.items())
     body = (
-        f"<p>수집 {esc(data.get('generated') or '-')}</p>"
-        f"<p>한도 {limit_text}</p>{disk}{table}"
-        "<h2>최근 헬스 기록</h2>"
-        f"<pre>{esc(event_text) or '없음'}</pre>"
-        "<p>이 화면은 보기만 합니다. 재시작이나 업데이트는 하지 않습니다.</p>"
+        "<section class='card'>"
+        f"<p class='muted'>수집 {esc(data.get('generated') or '-')}</p>"
+        f"<p>한도 {limit_text}</p>{disk}</section>"
+        f"<section class='card'>{table}</section>"
+        "<section class='card'><h2>최근 헬스 기록</h2>"
+        f"<pre>{esc(event_text) or '없음'}</pre></section>"
+        "<p class='muted'>컨테이너는 여기서 재시작하지 않습니다.</p>"
     )
     return shell("상태", body)
 
 
-def page_update():
+def load_run():
+    path = os.path.join(ADMIN_DATA, "update-status.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def page_update(token="", result=""):
     data = load_status() or {}
     version = data.get("version") or {}
     word = version.get("update") or "확인 안 됨"
     klass = " class='warn'" if word == "업데이트 있음" else ""
+    run = load_run() or {}
+    state = run.get("state") or ""
+    notice = {
+        "queued": "요청을 남겼습니다. 호스트가 곧 실행합니다.",
+        "pending": "이미 대기 중인 요청이 있습니다.",
+        "running": "업데이트가 이미 실행 중입니다.",
+        "invalid": "요청을 남기지 못했습니다.",
+    }.get(result, "")
+    form = ""
+    if state != "running" and result != "pending":
+        form = (
+            "<form method='post' action='/admin/update'>"
+            f"<input type='hidden' name='csrf' value='{esc(token)}'>"
+            "<p>저장소와 이미지를 업데이트합니다. 그동안 접속이 잠깐 끊길 수 있습니다.</p>"
+            "<label><input type='checkbox' name='confirm' value='yes'> 실행을 확인합니다</label>"
+            "<button>업데이트 요청</button></form>"
+        )
     body = (
-        "<p>캐시만 봅니다. 이 페이지는 원격에 묻지 않습니다.</p>"
+        "<section class='card'>"
+        "<p class='muted'>버전은 캐시만 봅니다. 이 페이지는 원격에 묻지 않습니다.</p>"
         f"<p>버전 {esc(version.get('rev') or 'unknown')}</p>"
         f"<p>변형 {esc(version.get('variant') or 'unknown')}</p>"
         f"<p{klass}>업데이트 {esc(word)}</p>"
-        f"<p>수집 {esc(data.get('generated') or '-')}</p>"
+        f"<p class='muted'>수집 {esc(data.get('generated') or '-')}</p>"
+        "</section>"
+        "<section class='card'><h2>업데이트 요청</h2>"
+        f"<p>{esc(notice)}</p>{form}"
+        "<pre id='run'></pre></section>"
+        "<script>function show(text){var el=document.getElementById('run');if(el)el.textContent=text||'';}"
+        "function poll(){fetch('/admin/update/poll').then(function(r){return r.json()}).then(function(j){"
+        "show(j.text||'');if(j.state==='running'||j.state==='queued')setTimeout(poll,3000);})"
+        ".catch(function(){show('연결이 끊겼습니다. 다시 연결합니다.');setTimeout(poll,3000);});}"
+        "poll();</script>"
     )
     return shell("업데이트", body)
+
+
+def update_poll_json():
+    run = load_run() or {}
+    lines = []
+    path = os.path.join(ADMIN_DATA, "update-run.log")
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            lines = [redact_line(line) for line in deque(handle, maxlen=40)]
+    except OSError:
+        lines = []
+    state = str(run.get("state") or "")
+    text = "\n".join(
+        [
+            f"상태 {state or '-'}",
+            f"시작 {run.get('started') or '-'}",
+            f"끝 {run.get('finished') or '-'}",
+            f"이전 {run.get('before') or '-'}",
+            f"이후 {run.get('after') or '-'}",
+            f"요청자 {run.get('cn') or '-'}",
+            run.get("error") or "",
+            *lines,
+        ]
+    ).strip()
+    return json.dumps({"state": state, "text": text}, ensure_ascii=False)
+
+
+CN_RE = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
+AT_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{4}$")
+
+
+def safe_cn(cn):
+    text = (cn or "").strip()
+    if CN_RE.fullmatch(text):
+        return text
+    return "-"
+
+
+def request_path():
+    os.makedirs(ADMIN_REQUESTS, exist_ok=True)
+    return os.path.join(ADMIN_REQUESTS, "update.request")
+
+
+def submit_update(cn):
+    run = load_run() or {}
+    if run.get("state") == "running":
+        return "running"
+    path = request_path()
+    if os.path.exists(path):
+        return "pending"
+    stamp = datetime.now(JST).strftime("%Y-%m-%dT%H:%M:%S%z")
+    body = f"action=update\nat={stamp}\ncn={safe_cn(cn)}\n"
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(body)
+    os.replace(tmp, path)
+    return "queued"
 
 
 def _safe_join(root, name):
@@ -533,9 +674,14 @@ def page_logs(query):
     script = ""
     if live:
         script = (
-            "<script>setInterval(function(){fetch('/admin/logs/poll?source='+encodeURIComponent(%s))"
-            ".then(function(r){return r.json()}).then(function(j){"
-            "document.getElementById('tail').textContent=(j.lines||[]).join('\\n')})},5000)</script>"
+            "<script>function fill(lines){var body=document.getElementById('logbody');if(!body)return;"
+            "while(body.firstChild)body.removeChild(body.firstChild);"
+            "(lines||[]).forEach(function(line,i){var tr=document.createElement('tr');"
+            "var a=document.createElement('td');var b=document.createElement('td');"
+            "a.textContent=String(i+1);b.textContent=line;tr.appendChild(a);tr.appendChild(b);body.appendChild(tr);});}"
+            "setInterval(function(){fetch('/admin/logs/poll?source='+encodeURIComponent(%s))"
+            ".then(function(r){return r.json()}).then(function(j){fill(j.lines||[])})"
+            ".catch(function(){})},5000)</script>"
             % json.dumps(source)
         )
     body = (
@@ -548,9 +694,11 @@ def page_logs(query):
         f"<label><input type='checkbox' name='errors' value='1'{checked_err}> 에러만</label>"
         f"<label><input type='checkbox' name='live' value='1'{checked_live}> 실시간</label>"
         "<button>보기</button></form>"
+        + "<section class='card'>"
         + note
-        + f"<pre id='tail'>{esc(chr(10).join(lines))}</pre>"
+        + log_table(lines)
         + pager
+        + "</section>"
         + script
     )
     return shell("로그", body)
@@ -639,6 +787,37 @@ def build_status(admin_dir, meta_path, rows_path):
     os.replace(tmp, dest)
 
 
+def one_line(value):
+    return (value or "").replace("\n", " ").replace("\r", "")[:160]
+
+
+def write_run_status(directory, state, started, finished, before, after, cn, error):
+    if state not in ("queued", "running", "success", "failed"):
+        raise SystemExit("bad state")
+    cn = safe_cn(cn)
+    payload = {
+        "state": state,
+        "started": one_line(started),
+        "finished": one_line(finished),
+        "before": one_line(before),
+        "after": one_line(after),
+        "cn": cn,
+        "error": one_line(error),
+    }
+    os.makedirs(directory, exist_ok=True)
+    dest = os.path.join(directory, "update-status.json")
+    tmp = dest + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False)
+        handle.write("\n")
+    os.replace(tmp, dest)
+    stamp = one_line(finished) or one_line(started) or "-"
+    with open(os.path.join(directory, "update-run.log"), "a", encoding="utf-8") as handle:
+        handle.write(
+            f"{stamp} state={state} cn={cn} before={payload['before']} after={payload['after']}\n"
+        )
+
+
 def main(argv):
     if len(argv) >= 2 and argv[1] == "--redact":
         for line in sys.stdin:
@@ -647,7 +826,10 @@ def main(argv):
     if len(argv) == 5 and argv[1] == "--build-status":
         build_status(argv[2], argv[3], argv[4])
         return 0
-    sys.stderr.write("usage: dashboard.py --redact | --build-status DIR META ROWS\n")
+    if len(argv) == 10 and argv[1] == "--write-run-status":
+        write_run_status(*argv[2:])
+        return 0
+    sys.stderr.write("usage: dashboard.py --redact | --build-status DIR META ROWS | --write-run-status ...\n")
     return 1
 
 
