@@ -174,7 +174,7 @@ out=$(run_cmd logs rotate 2>&1) || fail "logs rotate failed"
 [[ ! -s "$tmp/logs/access.log" ]] || fail "rotate left the active log in place"
 gzip -dc "$tmp/logs/access.log.2.gz" | grep -q '09:12:00' || fail "delaycompress did not gzip the previous file"
 
-# Interactive menu: 12 follows until Ctrl+C, then the menu returns.
+# Interactive menu: monitoring → logs follows until Ctrl+C, then the menu returns.
 touch "$tmp/state/webtop.running" "$tmp/state/webtop-nginx.running"
 printf '%s\n' "$sample" > "$tmp/logs/access.log"
 python3 - "$ROOT/webtop.sh" <<'PY' || fail "interactive ctrl-c did not return to the menu"
@@ -224,7 +224,10 @@ def wait_for(text, sec):
     return False
 if not wait_for("번호:", 3):
     raise SystemExit("no menu")
-os.write(master, b"12\n")
+os.write(master, b"1\n")
+if not wait_for("로그 보기", 3):
+    raise SystemExit("no monitoring menu")
+os.write(master, b"2\n")
 if not wait_for("전체 컨테이너", 3):
     raise SystemExit("no logs menu")
 os.write(master, b"2\n")
@@ -244,7 +247,7 @@ if not wait_for("Enter를 누르면 메뉴로", 3):
 os.write(master, b"\n")
 if not wait_for("번호:", 3):
     raise SystemExit("ctrl-c did not return to the menu")
-os.write(master, b"13\n")
+os.write(master, b"3\n")
 if not wait_for("로그 (access", 3):
     raise SystemExit("no access prompt")
 os.write(master, b"\n")
@@ -257,6 +260,11 @@ os.write(master, b"\n")
 if not wait_for("번호:", 3):
     raise SystemExit("access follow did not redraw the menu")
 os.write(master, b"0\n")
+if not wait_for("설치/초기 설정", 3):
+    raise SystemExit("submenu did not return to the main menu")
+os.write(master, b"0\n")
+if not wait_for("종료합니다", 3):
+    raise SystemExit("main menu did not exit")
 pump(0.5)
 os.close(master)
 _, status = os.waitpid(proc, 0)
