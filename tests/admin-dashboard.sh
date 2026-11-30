@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# The /admin/ dashboard only reads files the host collector wrote.
+set -u
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+FAIL=0
+
+fail() {
+  printf 'FAIL %s\n' "$*" >&2
+  FAIL=1
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/logs" "$tmp/admin/containers"
+
+if grep -n 'docker.sock' "$ROOT/deploy/docker-compose.yml" | grep -vE '^[[:space:]]*[0-9]+:[[:space:]]*#'; then
+  fail "compose publishes a docker.sock mount"
+fi
+grep -q './logs/admin:/admin-data:ro' "$ROOT/deploy/docker-compose.yml" || fail "admin data is not read-only"
+grep -F -q 'upstream_time=' "$ROOT/deploy/nginx/nginx.conf" || fail "access log has no upstream time"
+grep -q '/admin/certs' "$ROOT/deploy/certadmin/certadmin.py" || fail "cert page moved without a route"
+! grep -q 'docker.sock' "$ROOT/deploy/certadmin/dashboard.py" || fail "dashboard mentions docker.sock"
+
+python3 -m py_compile "$ROOT/deploy/certadmin/dashboard.py" "$ROOT/deploy/certadmin/certadmin.py" || fail "python compile failed"
+
+ADMIN_DATA="$tmp/admin" ADMIN_LOG_DIR="$tmp/logs" python3 - "$ROOT" "$tmp" <<'PY' || fail "dashboard behavior"
+import gzip
+import os
+import sys
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, os.path.join(sys.argv[1], "deploy", "certadmin"))
+os.environ["ADMIN_DATA"] = os.path.join(sys.argv[2], "admin")
+os.environ["ADMIN_LOG_DIR"] = os.path.join(sys.argv[2], "logs")
+import importlib
+import dashboard
+importlib.reload(dashboard)
+
+assert dashboard.mask_ip("203.0.113.9") == "203.0.113.0", dashboard.mask_ip("203.0.113.9")
+secret = "-----BEGIN PRIVATE KEY-----\nSECRETKEYMATERIAL\n-----END PRIVATE KEY-----"
+assert "SECRETKEYMATERIAL" not in dashboard.redact_line(secret)
+assert dashboard.redact_line(secret) == "[redacted]"
+
+line = (
+    '2026-11-30T15:37:00+09:00 client=203.0.113.9 country="KR" '
+    'method=GET uri="/admin/?token=abc" status=500 bytes=1 '
+    'upstream_time=0.018'
+)
+text, code = dashboard.format_access(line)
+assert code == 500
+assert "203.0.113.9" not in text
+assert "203.0.113.0" in text
+assert "country=KR" in text
+assert "status=500" in text
+assert "upstream=0.018" in text
+assert "token" not in text
+
+old = "2026-11-01T01:00:00+09:00 client=198.51.100.8 country=\"JP\" method=GET uri=\"/old\" status=200 bytes=1 upstream_time=0.001\n"
+path = os.path.join(os.environ["ADMIN_LOG_DIR"], "access.log.1.gz")
+with gzip.open(path, "wt", encoding="utf-8") as handle:
+    handle.write(old)
+with open(os.path.join(os.environ["ADMIN_LOG_DIR"], "access.log"), "w", encoding="utf-8") as handle:
+    handle.write(line + "\n")
+
+start = datetime(2026, 11, 30, 15, 0, tzinfo=ZoneInfo("Asia/Tokyo"))
+end = datetime(2026, 11, 30, 16, 0, tzinfo=ZoneInfo("Asia/Tokyo"))
+lines, _more, _trunc, _span, outside = dashboard.collect_lines("access", start, end, False, 1)
+assert not outside
+assert any("203.0.113.0" in item for item in lines)
+assert all("198.51.100.8" not in item for item in lines)
+assert all("/old" not in item for item in lines)
+
+wide_start = datetime(2026, 11, 1, 0, 0, tzinfo=ZoneInfo("Asia/Tokyo"))
+lines, _more, _trunc, _span, outside = dashboard.collect_lines("access", wide_start, end, False, 1)
+assert any("198.51.100.0" in item for item in lines), lines
+
+meta = os.path.join(os.environ["ADMIN_DATA"], "meta")
+rows = os.path.join(os.environ["ADMIN_DATA"], "rows")
+with open(meta, "w", encoding="utf-8") as handle:
+    handle.write("generated=2026-11-30T18:00:00+0900\n")
+    handle.write("disk_free_pct=10\n")
+    handle.write("disk_low=1\n")
+    handle.write("rev=abc1234 (2026-11-30)\n")
+    handle.write("variant=kasm\n")
+    handle.write("update=업데이트 있음\n")
+    handle.write("limit_webtop=8192m\n")
+    handle.write("limit_nginx=256m\n")
+    handle.write("limit_certadmin=256m\n")
+with open(rows, "w", encoding="utf-8") as handle:
+    handle.write("webtop|running|healthy|true|2|2026-11-30T00:00:00Z|1.00%|10MiB / 8GiB\n")
+dashboard.build_status(os.environ["ADMIN_DATA"], meta, rows)
+page = dashboard.page_status()
+assert "15%" in page
+assert "webtop" in page
+assert "OOM" in page or "예" in page
+update = dashboard.page_update()
+assert "업데이트 있음" in update
+assert "kasm" in update
+assert "abc1234" in update
+print("dashboard checks ok")
+PY
+
+if [[ "$FAIL" -ne 0 ]]; then
+  printf 'admin dashboard regression failed\n' >&2
+  exit 1
+fi
+printf 'admin dashboard regression ok\n'

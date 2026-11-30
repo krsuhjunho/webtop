@@ -91,6 +91,8 @@ services:
     environment:
       CERT_DIR: /certs
       LOG_PATH: /logs/certadmin.log
+      ADMIN_DATA: /admin-data
+      ADMIN_LOG_DIR: /logs
       ADMIN_CNS: ${ADMIN_CNS:-}
       CERTADMIN_PROXY_SECRET: ${CERTADMIN_PROXY_SECRET:?set CERTADMIN_PROXY_SECRET in deploy/.env}
       ENROLL_TTL_SECONDS: ${ENROLL_TTL_SECONDS:-600}
@@ -99,6 +101,8 @@ services:
     volumes:
       - ./certs:/certs
       - ./logs:/logs
+      # Host health-watch writes this. The dashboard only reads it.
+      - ./logs/admin:/admin-data:ro
     networks:
       - webtop
 

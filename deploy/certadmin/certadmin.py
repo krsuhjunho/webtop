@@ -16,6 +16,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import dashboard
 import guide
 
 CERT_DIR = os.environ.get("CERT_DIR", "/certs")
@@ -623,7 +624,31 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/admin/ca.cer", "/admin/ca.crt"):
             self.send_ca(path.endswith(".cer"), admin=True)
             return
-        if path == "/admin" or path == "/admin/":
+        if path in ("/admin", "/admin/", "/admin/status"):
+            if not self.admin_ok():
+                return
+            self.reply(200, dashboard.page_status())
+            return
+        if path == "/admin/logs":
+            if not self.admin_ok():
+                return
+            self.reply(200, dashboard.page_logs(parse_qs(urlparse(self.path).query)))
+            return
+        if path == "/admin/logs/poll":
+            if not self.admin_ok():
+                return
+            self.reply(
+                200,
+                dashboard.poll_json(parse_qs(urlparse(self.path).query)),
+                "application/json; charset=utf-8",
+            )
+            return
+        if path == "/admin/update":
+            if not self.admin_ok():
+                return
+            self.reply(200, dashboard.page_update())
+            return
+        if path == "/admin/certs":
             self.admin_page()
             return
         if path.startswith("/admin/dl/"):
@@ -705,7 +730,8 @@ class Handler(BaseHTTPRequestHandler):
                 )
             )
         body = (
-            ca_block("/admin/ca")
+            dashboard.nav()
+            + ca_block("/admin/ca")
             + install_block(self.headers.get("User-Agent", ""))
             + "<table border='1'><tr><th>CN</th><th>시리얼</th><th>만료</th><th>상태</th><th>관리자</th></tr>"
             + "".join(rows)
