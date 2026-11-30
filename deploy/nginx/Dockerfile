@@ -6,7 +6,8 @@ RUN apk add --no-cache \
       nginx-mod-stream-geoip2 \
       libmaxminddb \
       tzdata \
-      ca-certificates
+      ca-certificates \
+      wget
 
 COPY nginx.conf /etc/nginx/nginx.conf.template
 COPY geoip-base.conf /etc/nginx/geoip-base.conf
