@@ -84,6 +84,8 @@ OPT_FOLLOW=0
 OPT_ERRORS=0
 OPT_LINES=""
 OPT_SINCE=""
+OPT_UNTIL=""
+OPT_RANGES=0
 OPT_HTTPS=""
 OPT_HTTP=""
 OPT_SCHEDULE=""
@@ -185,7 +187,9 @@ usage() {
                         1|all  2|webtop  3|access  4|error  5|certadmin
                         6|filebrowser  7|update  8|login  9|errors
                         nginx|geoipupdate 는 그 컨테이너 로그
-                        -f  -n N  --since 1h  --errors
+                        -f  -n N  --since 시각  --until 시각  --errors
+                        --ranges 는 가진 기간만 보여 줍니다
+  logs rotate           nginx 로그를 회전하고 컨테이너에 reopen
   access                접속 로그 (access-log 와 같음)
   access-log [종류]     access|certadmin|update. 메뉴에서는 따라가기
   geo-status            GeoIP DB, 허용 국가, Nginx 네트워크 모드
@@ -220,8 +224,8 @@ usage() {
   --name-constraint 도메인|IP
                         새 CA 가 서명할 수 있는 이름. 반복 가능
   --service webtop|nginx|geoipupdate|certadmin|filebrowser|all
-  -f  --since 1h  -n N  --errors
-                        logs 전용. 실시간, 기간, 줄 수, 에러만
+  -f  --since 시각  --until 시각  -n N  --errors  --ranges
+                        logs 전용. 시각은 2h, 14:00, 11-30 14:00, 2026-11-30 14:00
   geo-test 의 IP 는 명령 뒤에 그대로 적습니다
   --profile low-power|balanced|quality
   --variant selkies|kasm  기본은 selkies (:latest). kasm 은 XFCE (:kasm)
@@ -1562,7 +1566,7 @@ run_interruptible() {
 
 show_container_logs() {
   local svc=$1 name state follow=0 lines
-  local -a since_args=()
+  local -a since_args=() until_args=()
   lines=${OPT_LINES:-$LOG_TAIL}
   name=$(service_container "$svc") || return 1
   inspect_container "$name"
@@ -1578,16 +1582,14 @@ show_container_logs() {
   elif [[ "$NONINTERACTIVE" -eq 0 && -t 1 && "$state" -eq 0 ]]; then
     follow=1
   fi
-  if [[ -n "${OPT_SINCE:-}" ]]; then
-    since_args=(--since "$OPT_SINCE")
-  fi
+  logs_fill_docker_window since_args until_args || return 1
   if [[ "$follow" -eq 1 && "$state" -eq 0 ]]; then
-    run_interruptible docker logs --tail "$lines" "${since_args[@]}" -f "$name"
+    run_interruptible docker logs --tail "$lines" "${since_args[@]}" "${until_args[@]}" -f "$name"
   else
     if [[ "${OPT_ERRORS:-0}" -eq 1 ]]; then
-      docker logs --tail "$lines" "${since_args[@]}" "$name" 2>&1 | logs_error_filter || true
+      docker logs --tail "$lines" "${since_args[@]}" "${until_args[@]}" "$name" 2>&1 | logs_error_filter || true
     else
-      docker logs --tail "$lines" "${since_args[@]}" "$name" || return 1
+      docker logs --tail "$lines" "${since_args[@]}" "${until_args[@]}" "$name" || return 1
     fi
     if [[ "$state" -eq 1 ]]; then
       explain_docker_failure "$name" 1
@@ -1599,11 +1601,9 @@ show_container_logs() {
 
 show_all_logs() {
   local svc name state found=0 running=0 spec lines do_follow=0
-  local -a follow=() since_args=()
+  local -a follow=() since_args=() until_args=()
   lines=${OPT_LINES:-$LOG_TAIL}
-  if [[ -n "${OPT_SINCE:-}" ]]; then
-    since_args=(--since "$OPT_SINCE")
-  fi
+  logs_fill_docker_window since_args until_args || return 1
   for svc in webtop nginx geoipupdate certadmin filebrowser; do
     name=$(service_container "$svc")
     inspect_container "$name"
@@ -1622,9 +1622,9 @@ show_all_logs() {
     else
       info "[$svc] ${name} (중지됨)"
       if [[ "${OPT_ERRORS:-0}" -eq 1 ]]; then
-        docker logs --tail "$lines" "${since_args[@]}" "$name" 2>&1 | logs_error_filter || true
+        docker logs --tail "$lines" "${since_args[@]}" "${until_args[@]}" "$name" 2>&1 | logs_error_filter || true
       else
-        docker logs --tail "$lines" "${since_args[@]}" "$name" || true
+        docker logs --tail "$lines" "${since_args[@]}" "${until_args[@]}" "$name" || true
       fi
     fi
   done
@@ -1642,9 +1642,9 @@ show_all_logs() {
     for spec in "${follow[@]}"; do
       info "[${spec%%|*}] ${spec#*|}"
       if [[ "${OPT_ERRORS:-0}" -eq 1 ]]; then
-        docker logs --tail "$lines" "${since_args[@]}" "${spec#*|}" 2>&1 | logs_error_filter || true
+        docker logs --tail "$lines" "${since_args[@]}" "${until_args[@]}" "${spec#*|}" 2>&1 | logs_error_filter || true
       else
-        docker logs --tail "$lines" "${since_args[@]}" "${spec#*|}" || true
+        docker logs --tail "$lines" "${since_args[@]}" "${until_args[@]}" "${spec#*|}" || true
       fi
     done
     if [[ "$running" -eq 0 ]]; then
@@ -1662,7 +1662,7 @@ show_all_logs() {
   for spec in "${follow[@]}"; do
     psvc=${spec%%|*}
     pname=${spec#*|}
-    docker logs --tail "$lines" "${since_args[@]}" -f "$pname" 2>&1 | awk -v p="[${psvc}] " '{ print p $0; fflush() }' &
+    docker logs --tail "$lines" "${since_args[@]}" "${until_args[@]}" -f "$pname" 2>&1 | awk -v p="[${psvc}] " '{ print p $0; fflush() }' &
     pids+=("$!")
   done
   while [[ "$interrupted" -eq 0 ]]; do
@@ -1807,6 +1807,7 @@ cmd_link() {
   ok "링크를 만들었습니다: ${dest} -> ${SCRIPT_PATH}"
   write_bash_completion "$name"
   cmd_login_install || true
+  logs_ensure_rotate_cron || true
 }
 
 cmd_filebrowser() {
@@ -1917,7 +1918,7 @@ logs_error_filter() {
 }
 
 logs_have_menu() {
-  [[ -n "${OPT_LINES:-}" || "${OPT_FOLLOW:-0}" -eq 1 || -n "${OPT_SINCE:-}" || "${OPT_ERRORS:-0}" -eq 1 ]] && return 1
+  [[ -n "${OPT_LINES:-}" || "${OPT_FOLLOW:-0}" -eq 1 || -n "${OPT_SINCE:-}" || -n "${OPT_UNTIL:-}" || "${OPT_ERRORS:-0}" -eq 1 || "${OPT_RANGES:-0}" -eq 1 ]] && return 1
   if [[ "$NONINTERACTIVE" -eq 0 ]]; then
     return 0
   fi
@@ -2051,16 +2052,25 @@ logs_open_less() {
 logs_view_file() {
   local kind=$1 path=$2 mode=${3:-} lines
   lines=${OPT_LINES:-$LOG_TAIL}
-  if [[ ! -e "$path" ]]; then
+  if [[ -z "$mode" && ( -n "${OPT_SINCE:-}" || -n "${OPT_UNTIL:-}" || -n "${LOGS_RANGE_START:-}" ) ]]; then
+    mode=range
+  fi
+  if [[ ! -e "$path" && "$mode" != "range" && "$mode" != "hour" ]]; then
     err "로그 파일이 없습니다: ${path}"
     return 1
   fi
-  if [[ ! -s "$path" ]]; then
+  if [[ -f "$path" && ! -s "$path" && "$mode" != "range" && "$mode" != "hour" ]]; then
     warn "로그 파일이 비어 있습니다: ${path}"
   fi
   case "$mode" in
     follow) logs_follow_formatted "$kind" "$path" "$lines" ;;
-    hour) logs_since_formatted "$kind" "$path" "${OPT_SINCE:-1h}" "$lines" ;;
+    hour|range)
+      if [[ "$mode" == "hour" && -z "${LOGS_RANGE_START:-}" ]]; then
+        LOGS_RANGE_START=$(date -d '1 hour ago' +%s)
+        LOGS_RANGE_END=$(date +%s)
+      fi
+      logs_range_formatted "$kind" "$path" "$kind"
+      ;;
     less)
       logs_open_less "$path" || logs_tail_formatted "$kind" "$path" "$lines"
       ;;
@@ -2172,6 +2182,426 @@ logs_dispatch() {
   esac
 }
 
+logs_as_docker_time() {
+  local spec=$1 epoch
+  if [[ "$spec" =~ ^[0-9]+[hm]$ ]]; then
+    printf '%s' "$spec"
+    return 0
+  fi
+  if [[ "$spec" =~ ^[0-9]+$ ]]; then
+    date -d "@$spec" --iso-8601=seconds
+    return 0
+  fi
+  epoch=$(logs_parse_time "$spec") || return 1
+  date -d "@$epoch" --iso-8601=seconds
+}
+
+logs_fill_docker_window() {
+  local -n _since=$1 _until=$2 conv
+  _since=()
+  _until=()
+  if [[ -n "${LOGS_RANGE_START:-}" && -z "${OPT_SINCE:-}" ]]; then
+    OPT_SINCE=$LOGS_RANGE_START
+  fi
+  if [[ -n "${LOGS_RANGE_END:-}" && -z "${OPT_UNTIL:-}" ]]; then
+    OPT_UNTIL=$LOGS_RANGE_END
+  fi
+  if [[ -n "${OPT_SINCE:-}" ]]; then
+    conv=$(logs_as_docker_time "$OPT_SINCE") || { err "시작 시각을 해석하지 못했습니다: ${OPT_SINCE}"; return 1; }
+    _since=(--since "$conv")
+  fi
+  if [[ -n "${OPT_UNTIL:-}" ]]; then
+    conv=$(logs_as_docker_time "$OPT_UNTIL") || { err "끝 시각을 해석하지 못했습니다: ${OPT_UNTIL}"; return 1; }
+    _until=(--until "$conv")
+  fi
+}
+
+logs_parse_time() {
+  local spec=$1 year
+  if [[ "$spec" =~ ^[0-9]+[hm]$ ]]; then
+    logs_since_epoch "$spec"
+    return 0
+  fi
+  if [[ "$spec" =~ ^([0-9]{1,2}):([0-9]{2})$ ]]; then
+    TZ=Asia/Tokyo date -d "today ${BASH_REMATCH[1]}:${BASH_REMATCH[2]}" +%s
+    return 0
+  fi
+  if [[ "$spec" =~ ^([0-9]{1,2})[-/]([0-9]{1,2})[[:space:]]+([0-9]{1,2}):([0-9]{2})$ ]]; then
+    year=$(TZ=Asia/Tokyo date +%Y)
+    TZ=Asia/Tokyo date -d "${year}-${BASH_REMATCH[1]}-${BASH_REMATCH[2]} ${BASH_REMATCH[3]}:${BASH_REMATCH[4]}" +%s
+    return 0
+  fi
+  TZ=Asia/Tokyo date -d "$spec" +%s
+}
+
+logs_line_epoch() {
+  local line=$1 stamp
+  stamp=${line%%[[:space:]]*}
+  [[ -n "$stamp" ]] || return 1
+  date -d "$stamp" +%s 2>/dev/null || date -d "${stamp/T/ }" +%s 2>/dev/null
+}
+
+logs_list_files() {
+  local base=$1 dir name rest f restore
+  dir=$(dirname "$base")
+  name=$(basename "$base")
+  local -a rotated=()
+  restore=$(shopt -p nullglob)
+  shopt -s nullglob
+  for f in "$dir/$name".[0-9] "$dir/$name".[0-9][0-9] "$dir/$name".[0-9].gz "$dir/$name".[0-9][0-9].gz; do
+    rest=${f##*/}
+    rest=${rest#"$name".}
+    rest=${rest%.gz}
+    [[ "$rest" =~ ^[0-9]+$ ]] || continue
+    rotated+=("$rest $f")
+  done
+  eval "$restore"
+  if [[ ${#rotated[@]} -gt 0 ]]; then
+    printf '%s\n' "${rotated[@]}" | sort -nr | awk '{print $2}'
+  fi
+  if [[ -f "$base" ]]; then
+    printf '%s\n' "$base"
+  fi
+}
+
+logs_file_edge() {
+  local which=$1 file=$2
+  if [[ "$file" == *.gz ]]; then
+    if [[ "$which" == first ]]; then
+      gzip -dc -- "$file" 2>/dev/null | head -n 1
+    else
+      gzip -dc -- "$file" 2>/dev/null | tail -n 1
+    fi
+    return 0
+  fi
+  if [[ "$which" == first ]]; then
+    head -n 1 -- "$file" 2>/dev/null
+  else
+    tail -n 1 -- "$file" 2>/dev/null
+  fi
+}
+
+logs_file_span() {
+  local base=$1 first_file last_file first_line last_line old new
+  local -a files=()
+  mapfile -t files < <(logs_list_files "$base")
+  [[ ${#files[@]} -gt 0 ]] || return 1
+  first_file=${files[0]}
+  last_file=${files[${#files[@]}-1]}
+  first_line=$(logs_file_edge first "$first_file")
+  last_line=$(logs_file_edge last "$last_file")
+  old=$(logs_line_epoch "$first_line" || true)
+  new=$(logs_line_epoch "$last_line" || true)
+  [[ -n "$old" && -n "$new" ]] || return 1
+  printf '%s %s\n' "$old" "$new"
+}
+
+logs_fmt_epoch() {
+  TZ=Asia/Tokyo date -d "@$1" '+%m/%d %H:%M' 2>/dev/null || printf '%s' "$1"
+}
+
+logs_fmt_pair() {
+  local old=$1 new=$2
+  if [[ -z "$old" || -z "$new" ]]; then
+    printf '데이터 없음'
+    return 0
+  fi
+  printf '%s ~ %s' "$(logs_fmt_epoch "$old")" "$(logs_fmt_epoch "$new")"
+}
+
+logs_docker_span() {
+  local name=$1 first last old new cache now line mtime
+  cache=${WEBTOP_RANGE_CACHE:-/tmp/webtop-log-ranges-${UID:-0}}
+  mtime=0
+  if have docker; then
+    mtime=$(docker inspect -f '{{.State.StartedAt}}' "$name" 2>/dev/null || echo 0)
+  fi
+  now=$(date +%s)
+  if [[ -f "$cache" ]]; then
+    line=$(awk -v k="$name" -v mt="$mtime" -v now="$now" '$1==k && $2==mt && (now-$3)<60 {print $4, $5}' "$cache")
+    if [[ -n "$line" ]]; then
+      printf '%s\n' "$line"
+      return 0
+    fi
+  fi
+  have docker || return 1
+  inspect_container "$name"
+  case $? in
+    0|1) ;;
+    *) return 1 ;;
+  esac
+  first=$(docker logs --timestamps "$name" 2>&1 | head -n 1 || true)
+  last=$(docker logs --timestamps --tail 1 "$name" 2>&1 | tail -n 1 || true)
+  old=$(logs_line_epoch "$first" || true)
+  new=$(logs_line_epoch "$last" || true)
+  [[ -n "$old" && -n "$new" ]] || return 1
+  mkdir -p "$(dirname "$cache")" 2>/dev/null || true
+  awk -v k="$name" '$1!=k {print}' "$cache" 2>/dev/null >"$cache.tmp" || true
+  printf '%s %s %s %s %s\n' "$name" "$mtime" "$now" "$old" "$new" >>"$cache.tmp"
+  mv -f "$cache.tmp" "$cache" 2>/dev/null || true
+  printf '%s %s\n' "$old" "$new"
+}
+
+logs_source_span() {
+  local spec=$1 name
+  case "$spec" in
+    3|access) logs_file_span "$ACCESS_LOG" ;;
+    4|error|nginx-error) logs_file_span "${WEBTOP_NGINX_ERROR_LOG:-$ROOT/deploy/logs/error.log}" ;;
+    5|certadmin) logs_file_span "$CERTADMIN_LOG" ;;
+    7|update|cron) logs_file_span "$UPDATE_LOG" ;;
+    8|login|login-check) logs_file_span "$(login_cache_file)" ;;
+    2|webtop|kasm) logs_docker_span webtop ;;
+    nginx|geoipupdate|filebrowser)
+      name=$(service_container "$spec") || return 1
+      logs_docker_span "$name"
+      ;;
+    1|all|summary) logs_docker_span webtop ;;
+    *) return 1 ;;
+  esac
+}
+
+logs_span_text() {
+  local spec=$1 span old new
+  span=$(logs_source_span "$spec" 2>/dev/null || true)
+  if [[ -z "$span" ]]; then
+    printf '데이터 없음'
+    return 0
+  fi
+  read -r old new <<<"$span"
+  logs_fmt_pair "$old" "$new"
+}
+
+logs_print_ranges() {
+  local spec label
+  for spec in "1 전체 컨테이너" "2 webtop" "3 nginx access" "4 nginx error" "5 certadmin" "7 update" "8 login-check"; do
+    label=${spec#* }
+    spec=${spec%% *}
+    printf '%s: %s\n' "$label" "$(logs_span_text "$spec")"
+  done
+}
+
+logs_resolve_window() {
+  if [[ -z "${LOGS_RANGE_START:-}" && -n "${OPT_SINCE:-}" ]]; then
+    LOGS_RANGE_START=$(logs_parse_time "$OPT_SINCE") || { err "시작 시각을 해석하지 못했습니다: ${OPT_SINCE}"; return 1; }
+  fi
+  if [[ -z "${LOGS_RANGE_END:-}" ]]; then
+    if [[ -n "${OPT_UNTIL:-}" ]]; then
+      LOGS_RANGE_END=$(logs_parse_time "$OPT_UNTIL") || { err "끝 시각을 해석하지 못했습니다: ${OPT_UNTIL}"; return 1; }
+    else
+      LOGS_RANGE_END=$(date +%s)
+    fi
+  fi
+  if [[ -n "${LOGS_RANGE_START:-}" && "$LOGS_RANGE_END" -lt "$LOGS_RANGE_START" ]]; then
+    err "끝 시각이 시작보다 빠릅니다."
+    return 1
+  fi
+}
+
+logs_filter_epoch() {
+  local start=$1 end=$2 off
+  off=$(date +%z)
+  awk -v start="$start" -v end="$end" -v hostoff="$off" '
+    function ymd_epoch(y, mo, d, h, mi, se,    era, yoe, doy, doe) {
+      y += 0; mo += 0; d += 0; h += 0; mi += 0; se += 0
+      if (mo <= 2) y--
+      era = int((y >= 0 ? y : y - 399) / 400)
+      yoe = y - era * 400
+      doy = int((153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5) + d - 1
+      doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+      return (era * 146097 + doe - 719468) * 86400 + h * 3600 + mi * 60 + se
+    }
+    function line_epoch(line,    y, mo, d, h, mi, se, rest, sign, oh, om, utc, hoff) {
+      if (line ~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}/) {
+        y = substr(line, 1, 4); mo = substr(line, 6, 2); d = substr(line, 9, 2)
+        h = substr(line, 12, 2); mi = substr(line, 15, 2); se = substr(line, 18, 2)
+        rest = substr(line, 20, 6)
+        utc = ymd_epoch(y, mo, d, h, mi, se)
+        if (substr(rest, 1, 1) == "Z") return utc
+        if (substr(rest, 1, 1) == "+" || substr(rest, 1, 1) == "-") {
+          sign = (substr(rest, 1, 1) == "-") ? -1 : 1
+          oh = substr(rest, 2, 2) + 0
+          om = (substr(rest, 4, 1) == ":") ? substr(rest, 5, 2) + 0 : substr(rest, 4, 2) + 0
+          return utc - sign * (oh * 3600 + om * 60)
+        }
+      } else if (line ~ /^[0-9]{4}\/[0-9]{2}\/[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}/) {
+        y = substr(line, 1, 4); mo = substr(line, 6, 2); d = substr(line, 9, 2)
+        h = substr(line, 12, 2); mi = substr(line, 15, 2); se = substr(line, 18, 2)
+        utc = ymd_epoch(y, mo, d, h, mi, se)
+      } else {
+        return -1
+      }
+      hoff = (substr(hostoff, 2, 2) + 0) * 3600 + (substr(hostoff, 4, 2) + 0) * 60
+      if (substr(hostoff, 1, 1) == "-") hoff = -hoff
+      return utc - hoff
+    }
+    { e = line_epoch($0); if (e >= start && e <= end) print }
+  '
+}
+
+logs_emit_line() {
+  local kind=$1 line=$2
+  case "$kind" in
+    access|nginx) format_access_line "$line" ;;
+    certadmin|audit) format_certadmin_line "$line" ;;
+    *) printf '%s\n' "$line" ;;
+  esac
+}
+
+logs_file_overlaps() {
+  local file=$1 base=$2 start=$3 end=$4 mtime first epoch
+  mtime=$(stat -c %Y "$file" 2>/dev/null || echo 0)
+  if [[ "$file" != "$base" && "$mtime" -lt "$start" ]]; then
+    return 1
+  fi
+  first=$(logs_file_edge first "$file")
+  epoch=$(logs_line_epoch "$first" || true)
+  if [[ -n "$epoch" && "$epoch" -gt "$end" ]]; then
+    return 1
+  fi
+  return 0
+}
+
+logs_range_formatted() {
+  local kind=$1 base=$2 label=$3 start end span old new line file shown=0
+  logs_resolve_window || return 1
+  start=$LOGS_RANGE_START
+  end=$LOGS_RANGE_END
+  span=$(logs_file_span "$base" 2>/dev/null || true)
+  if [[ -z "$span" ]]; then
+    warn "${label}: 데이터 없음"
+    return 0
+  fi
+  read -r old new <<<"$span"
+  if [[ "$start" -gt "$new" || "$end" -lt "$old" ]]; then
+    warn "요청한 기간은 데이터 밖입니다. ${label}: $(logs_fmt_pair "$old" "$new")"
+    return 0
+  fi
+  while IFS= read -r file; do
+    [[ -n "$file" ]] || continue
+    logs_file_overlaps "$file" "$base" "$start" "$end" || continue
+    if [[ "$file" == *.gz ]]; then
+      while IFS= read -r line; do
+        logs_emit_line "$kind" "$line"
+        shown=1
+      done < <(gzip -dc -- "$file" 2>/dev/null | logs_filter_epoch "$start" "$end")
+    else
+      while IFS= read -r line; do
+        logs_emit_line "$kind" "$line"
+        shown=1
+      done < <(logs_filter_epoch "$start" "$end" <"$file")
+    fi
+  done < <(logs_list_files "$base")
+  if [[ "$shown" -eq 0 ]]; then
+    warn "그 기간의 줄이 없습니다. ${label}: $(logs_fmt_pair "$old" "$new")"
+  fi
+}
+
+logs_prompt_range() {
+  local start end
+  printf '시작 (예: 11-30 14:00, 2026-11-30 14:00, 14:00): ' >&2
+  IFS= read -r start || return 1
+  printf '끝 (비우면 지금): ' >&2
+  IFS= read -r end || return 1
+  LOGS_RANGE_START=$(logs_parse_time "$start") || { err "시작 시각을 해석하지 못했습니다: ${start}"; return 1; }
+  if [[ -z "${end//[[:space:]]/}" ]]; then
+    LOGS_RANGE_END=$(date +%s)
+  else
+    LOGS_RANGE_END=$(logs_parse_time "$end") || { err "끝 시각을 해석하지 못했습니다: ${end}"; return 1; }
+  fi
+}
+
+logs_choose_range() {
+  local choice
+  printf '\n기간\n'
+  printf ' 1) 오늘\n 2) 어제\n 3) 최근 1시간\n 4) 최근 6시간\n 5) 최근 24시간\n 6) 직접 입력\n 0) 뒤로\n'
+  choice=$(logs_read_choice "기간: " 6) || return 1
+  case "$choice" in
+    q|0) return 1 ;;
+    1)
+      LOGS_RANGE_START=$(TZ=Asia/Tokyo date -d 'today 00:00' +%s)
+      LOGS_RANGE_END=$(date +%s)
+      ;;
+    2)
+      LOGS_RANGE_START=$(TZ=Asia/Tokyo date -d 'yesterday 00:00' +%s)
+      LOGS_RANGE_END=$(TZ=Asia/Tokyo date -d 'today 00:00' +%s)
+      ;;
+    3) LOGS_RANGE_START=$(date -d '1 hour ago' +%s); LOGS_RANGE_END=$(date +%s) ;;
+    4) LOGS_RANGE_START=$(date -d '6 hours ago' +%s); LOGS_RANGE_END=$(date +%s) ;;
+    5) LOGS_RANGE_START=$(date -d '24 hours ago' +%s); LOGS_RANGE_END=$(date +%s) ;;
+    6) logs_prompt_range || return 1 ;;
+  esac
+}
+
+logs_rotate_file() {
+  local file=$1 size mtime today mday i prev
+  [[ -f "$file" && -s "$file" ]] || return 1
+  size=$(stat -c %s "$file")
+  mtime=$(stat -c %Y "$file")
+  today=$(TZ=Asia/Tokyo date +%Y-%m-%d)
+  mday=$(TZ=Asia/Tokyo date -d "@$mtime" +%Y-%m-%d)
+  if [[ "$mday" == "$today" && "$size" -lt 20971520 ]]; then
+    return 1
+  fi
+  rm -f "${file}.14" "${file}.14.gz"
+  for i in 13 12 11 10 9 8 7 6 5 4 3 2; do
+    prev=$((i + 1))
+    if [[ -f "${file}.${i}.gz" ]]; then
+      mv "${file}.${i}.gz" "${file}.${prev}.gz"
+    elif [[ -f "${file}.${i}" ]]; then
+      mv "${file}.${i}" "${file}.${prev}"
+    fi
+  done
+  if [[ -f "${file}.1" ]]; then
+    gzip -c "${file}.1" >"${file}.2.gz"
+    rm -f "${file}.1"
+  fi
+  mv "$file" "${file}.1"
+  : >"$file"
+  chmod 644 "$file" 2>/dev/null || true
+  info "회전했습니다: ${file}"
+}
+
+logs_rotate() {
+  local dir did_rotate=0
+  dir=$(dirname "$ACCESS_LOG")
+  if logs_rotate_file "$ACCESS_LOG"; then did_rotate=1; fi
+  if logs_rotate_file "${WEBTOP_NGINX_ERROR_LOG:-$dir/error.log}"; then did_rotate=1; fi
+  if logs_rotate_file "$dir/stream.log"; then did_rotate=1; fi
+  if [[ "$did_rotate" -eq 0 ]]; then
+    info "회전할 nginx 로그가 없습니다. 오늘 이미 돌았고 20MB 보다 작습니다."
+    return 0
+  fi
+  if have docker && docker inspect -f '{{.State.Running}}' webtop-nginx 2>/dev/null | grep -qx true; then
+    docker exec webtop-nginx nginx -s reopen >/dev/null 2>&1 || warn "nginx reopen 에 실패했습니다. 컨테이너가 옛 파일에 계속 쓸 수 있습니다."
+  else
+    info "webtop-nginx 가 꺼져 있어 reopen 은 생략했습니다."
+  fi
+}
+
+logs_rotate_cron_line() {
+  local flock_bin
+  flock_bin=$(command -v flock)
+  printf '%s %s -n %s env WEBTOP_FLOCKED=1 %s logs rotate >> %s 2>&1\n' \
+    "15 4 * * *" "$flock_bin" "$UPDATE_LOCK" "$SCRIPT_PATH" "$UPDATE_LOG"
+}
+
+logs_ensure_rotate_cron() {
+  local tmp line
+  have flock || return 0
+  command -v "$CRONTAB" >/dev/null 2>&1 || return 0
+  line=$(logs_rotate_cron_line)
+  if read_crontab | grep -q 'logs rotate'; then
+    info "로그 회전 cron 이 이미 있습니다."
+    return 0
+  fi
+  tmp=$(mktemp)
+  read_crontab >"$tmp"
+  printf '%s\n' "$line" >>"$tmp"
+  write_crontab "$tmp" || return 1
+  rm -f "$tmp"
+  info "매일 04:15 에 로그 회전을 등록했습니다."
+}
+
 logs_draw_sources() {
   local variant
   logs_style
@@ -2180,16 +2610,16 @@ logs_draw_sources() {
   printf '\n%s로그%s\n' "$LOGS_TITLE" "$LOGS_RESET"
   printf ' 1) 전체 컨테이너 요약\n'
   printf ' 2) webtop 컨테이너 (%s)\n' "$variant"
-  printf ' 3) nginx access.log\n'
-  printf ' 4) nginx error.log\n'
-  printf ' 5) certadmin\n'
+  printf ' 3) nginx access.log  (%s)\n' "$(logs_span_text access)"
+  printf ' 4) nginx error.log  (%s)\n' "$(logs_span_text error)"
+  printf ' 5) certadmin  (%s)\n' "$(logs_span_text certadmin)"
   if logs_filebrowser_ready; then
     printf ' 6) filebrowser\n'
   else
     printf ' %s6) filebrowser (실행 중이 아님)%s\n' "$LOGS_DIM" "$LOGS_RESET"
   fi
-  printf ' 7) self-update / cron 로그\n'
-  printf ' 8) login-check 캐시\n'
+  printf ' 7) self-update / cron 로그  (%s)\n' "$(logs_span_text update)"
+  printf ' 8) login-check 캐시  (%s)\n' "$(logs_span_text login)"
   printf ' 9) 에러만 모아보기\n'
   printf ' 0) 종료\n'
 }
@@ -2205,6 +2635,7 @@ logs_draw_modes() {
     logs_style
     printf ' %s4) less 로 열기 (less 없음)%s\n' "$LOGS_DIM" "$LOGS_RESET"
   fi
+  printf ' 5) 시간 범위 조회\n'
   printf ' 0) 뒤로\n'
 }
 
@@ -2214,6 +2645,7 @@ logs_mode_name() {
     2) printf 'follow' ;;
     3) printf 'hour' ;;
     4) printf 'less' ;;
+    5) printf 'range' ;;
     *) return 1 ;;
   esac
 }
@@ -2231,11 +2663,14 @@ logs_interactive_menu() {
       continue
     fi
     logs_draw_modes
-    mode_choice=$(logs_read_choice "보기: " 4) || return 0
+    mode_choice=$(logs_read_choice "보기: " 5) || return 0
     [[ "$mode_choice" == "q" || "$mode_choice" == "0" ]] && continue
     if [[ "$mode_choice" == "4" ]] && ! have less; then
       warn "less 가 없습니다. 최근 100줄을 보여 줍니다."
       mode_choice=1
+    fi
+    if [[ "$mode_choice" == "5" ]]; then
+      logs_choose_range || continue
     fi
     mode=$(logs_mode_name "$mode_choice") || continue
     LOGS_MODE_SET=1
@@ -2244,6 +2679,9 @@ logs_interactive_menu() {
     LOGS_MODE_SET=0
     OPT_FOLLOW=0
     OPT_SINCE=""
+    OPT_UNTIL=""
+    LOGS_RANGE_START=""
+    LOGS_RANGE_END=""
     OPT_ERRORS=0
     if [[ "$mode" != "follow" && "$mode" != "less" ]]; then
       printf 'Enter 또는 q 로 로그 메뉴로 돌아갑니다. '
@@ -2257,6 +2695,18 @@ cmd_logs() {
   if [[ -n "${OPT_LINES:-}" && ! "$OPT_LINES" =~ ^[0-9]+$ ]]; then
     err "-n 뒤에는 숫자를 적으세요."
     return 1
+  fi
+  if [[ "$svc" == "rotate" ]]; then
+    logs_rotate
+    return $?
+  fi
+  if [[ "${OPT_RANGES:-0}" -eq 1 ]]; then
+    if [[ -z "$svc" ]]; then
+      logs_print_ranges
+    else
+      printf '%s: %s\n' "$svc" "$(logs_span_text "$svc")"
+    fi
+    return 0
   fi
   if [[ -z "$svc" ]]; then
     if [[ "${OPT_ERRORS:-0}" -eq 1 ]]; then
@@ -3356,6 +3806,7 @@ cmd_auto_update() {
   fi
   mode=$(env_get UPDATE_MODE)
   mode=${mode:-check}
+  logs_rotate || true
   note_update "===== auto-update mode=${mode} self=$(env_get SELF_UPDATE) ====="
   if self_update_enabled; then
     if [[ "$mode" == "apply" ]]; then
@@ -3440,6 +3891,7 @@ cmd_cron_remove() {
   read_crontab | awk '
     $0 == "# webtop-managed" { skip = 1; next }
     /webtop\.sh auto-update/ { next }
+    /webtop\.sh logs rotate/ { next }
     { print }
   ' >"$tmp"
   write_crontab "$tmp"
@@ -3479,10 +3931,14 @@ cmd_cron_install() {
   read_crontab | awk '
     $0 == "# webtop-managed" { skip = 1; next }
     /webtop\.sh auto-update/ { next }
+    /webtop\.sh logs rotate/ { next }
     { print }
   ' >"$tmp"
-  printf '%s\n' "$cron_marker" >>"$tmp"
-  cron_command_line "$schedule" >>"$tmp"
+  {
+    printf '%s\n' "$cron_marker"
+    cron_command_line "$schedule"
+    logs_rotate_cron_line
+  } >>"$tmp"
   write_crontab "$tmp"
   rm -f "$tmp"
   ok "cron 을 등록했습니다. 모드=${mode}"
@@ -3649,6 +4105,8 @@ parse_opts() {
       -f|--follow) OPT_FOLLOW=1; shift ;;
       -n) OPT_LINES=$2; shift 2 ;;
       --since) OPT_SINCE=$2; shift 2 ;;
+      --until) OPT_UNTIL=$2; shift 2 ;;
+      --ranges) OPT_RANGES=1; shift ;;
       --errors) OPT_ERRORS=1; shift ;;
       --yes) OPT_YES=1; shift ;;
       --stash) OPT_STASH=1; shift ;;

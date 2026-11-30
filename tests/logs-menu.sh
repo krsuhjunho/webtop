@@ -153,6 +153,27 @@ out=$(run_cmd logs 9 --errors 2>&1) || fail "logs errors failed"
 printf '%s\n' "$out" | grep -q 'status=500' || fail "errors view missed HTTP 500"
 printf '%s\n' "$out" | grep -q 'status=200' && fail "errors view kept HTTP 200"
 
+access_line() {
+  printf '%s client=%s country="%s" private=0 cn="n" dn="/CN=n" serial=1 verify=SUCCESS method=GET uri="%s" status=200 bytes=1 ua="x"\n' "$1" "$2" "$3" "$4"
+}
+access_line '2026-11-01T01:00:00+09:00' 8.8.8.8 KR /ancient | gzip > "$tmp/logs/access.log.2.gz"
+access_line '2026-11-24T09:12:00+09:00' 9.9.9.9 JP /old > "$tmp/logs/access.log.1"
+access_line '2026-11-30T15:37:00+09:00' 1.2.3.4 KR /new > "$tmp/logs/access.log"
+out=$(run_cmd logs --ranges 2>&1) || fail "logs --ranges failed"
+printf '%s\n' "$out" | grep -q 'nginx access: 11/01 01:00 ~ 11/30 15:37' || fail "ranges missed the access span: $out"
+out=$(run_cmd logs access --since '2026-11-24 09:00' --until '2026-11-24 12:00' 2>&1) || fail "ranged access failed"
+printf '%s\n' "$out" | grep -q 'GET /old' || fail "range missed the rotated line: $out"
+printf '%s\n' "$out" | grep -q '/new' && fail "range included a later line"
+printf '%s\n' "$out" | grep -q '/ancient' && fail "range included an older gzip line"
+out=$(run_cmd logs access --since '2020-01-01 00:00' --until '2020-01-01 01:00' 2>&1) || fail "outside range failed"
+printf '%s\n' "$out" | grep -q '데이터 밖' || fail "outside range was silent: $out"
+printf '%s\n' "$(access_line '2026-11-20T00:00:00+09:00' 1.1.1.1 KR /turn)" > "$tmp/logs/access.log"
+touch -d '2026-11-20 00:00 +0900' "$tmp/logs/access.log"
+out=$(run_cmd logs rotate 2>&1) || fail "logs rotate failed"
+[[ -f "$tmp/logs/access.log.1" ]] || fail "rotate did not keep the previous file"
+[[ ! -s "$tmp/logs/access.log" ]] || fail "rotate left the active log in place"
+gzip -dc "$tmp/logs/access.log.2.gz" | grep -q '09:12:00' || fail "delaycompress did not gzip the previous file"
+
 # Interactive menu: 12 follows until Ctrl+C, then the menu returns.
 touch "$tmp/state/webtop.running" "$tmp/state/webtop-nginx.running"
 printf '%s\n' "$sample" > "$tmp/logs/access.log"
