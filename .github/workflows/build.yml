@@ -385,6 +385,15 @@ jobs:
             -t "${IMAGE}:kasm-sha-${GITHUB_SHA}" \
             "${args[@]}"
 
+  certadmin-import:
+    name: certadmin import
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Image includes every imported module
+        run: bash tests/certadmin-image.sh
+
   require-publish:
     name: require published manifest
     needs: [merge, merge-kasm]
