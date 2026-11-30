@@ -464,18 +464,7 @@ def esc(value):
 
 
 def page(title, body):
-    return (
-        "<!DOCTYPE html><html lang='ko'><meta charset='utf-8'>"
-        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
-        f"<title>{esc(title)}</title><style>"
-        "body{font-family:sans-serif;max-width:46rem;margin:1.5rem auto;padding:0 1rem;line-height:1.5}"
-        "code{font-family:ui-monospace,monospace;word-break:break-all}"
-        ".fp{font-size:1.05rem;background:#f4f4f4;padding:.6rem;border:1px solid #ccc}"
-        "details{margin:.4rem 0;border:1px solid #ddd;padding:.4rem .8rem}"
-        "summary{cursor:pointer;font-weight:600}"
-        "</style>"
-        f"<body><h1>{esc(title)}</h1>{body}</body></html>"
-    )
+    return dashboard.shell(title, body)
 
 
 def ca_cert_path():
@@ -761,8 +750,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
             )
         body = (
-            dashboard.nav()
-            + ca_block("/admin/ca")
+            ca_block("/admin/ca")
             + install_block(self.headers.get("User-Agent", ""))
             + "<table border='1'><tr><th>CN</th><th>시리얼</th><th>만료</th><th>상태</th><th>관리자</th></tr>"
             + "".join(rows)

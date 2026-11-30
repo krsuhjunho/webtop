@@ -130,6 +130,14 @@ status = os.path.join(os.environ["ADMIN_DATA"], "update-status.json")
 with open(status, "w", encoding="utf-8") as handle:
     handle.write('{"state":"running"}\n')
 assert dashboard.submit_update("laptop") == "running"
+import certadmin
+enroll = certadmin.page("기기 등록", "<p class='fp'><code>AA:BB</code></p><form><input type='hidden' name='csrf' value='keep'><button>인증서 만들기</button></form>")
+certs = certadmin.page("인증서 관리", "<form method='post' action='/admin/issue'><input type='hidden' name='csrf' value='keep'></form>")
+assert "#0f1419" in enroll and "#0f1419" in certs
+assert "상태" in enroll and "로그" in enroll and "인증서" in enroll and "업데이트" in enroll and "작업" in enroll
+assert "max-width:640px" in enroll
+assert "keep" in enroll and "keep" in certs
+assert "cdn" not in enroll.lower()
 print("dashboard checks ok")
 PY
 
