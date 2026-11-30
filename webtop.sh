@@ -4039,7 +4039,7 @@ admin_parse_request() {
     value=${line#*=}
     case "$key" in
       action)
-        [[ -z "$action" && "$value" =~ ^(update|restart|recreate|prune-preview|prune)$ ]] || return 1
+        [[ -z "$action" && "$value" =~ ^(check|update|restart|recreate|prune-preview|prune)$ ]] || return 1
         action=$value
         ;;
       at)
@@ -4066,6 +4066,39 @@ admin_parse_request() {
   printf '%s\n%s\n%s\n' "$action" "$target" "$cn"
 }
 
+admin_check_recent() {
+  local file now checked
+  file="$(admin_dir)/version-check.json"
+  [[ -f "$file" ]] || return 1
+  checked=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("checked_at") or 0)' "$file" 2>/dev/null || true)
+  now=$(date +%s)
+  [[ "$checked" =~ ^[0-9]+$ ]] || return 1
+  (( now - checked < 60 ))
+}
+
+admin_write_version_check() {
+  local result=$1 error=$2
+  have python3 || return 0
+  python3 "$ROOT/deploy/certadmin/dashboard.py" --write-version-check \
+    "$(admin_dir)" "$(date +%s)" "$(health_stamp)" "$result" "$error" \
+    "$(version_script_rev)" "$(version_variant)" "$(version_cache_word)" \
+    || warn "버전 확인 결과를 쓰지 못했습니다."
+}
+
+admin_run_version_check() {
+  local word result error=""
+  cmd_login_refresh || true
+  word=$(version_cache_word)
+  case "$word" in
+    최신) result=current ;;
+    업데이트\ 있음) result=behind ;;
+    *) result=error; error="version check failed" ;;
+  esac
+  admin_write_version_check "$result" "$error"
+  admin_collect || true
+  return 0
+}
+
 admin_container_name() {
   case "$1" in
     webtop) printf 'webtop' ;;
@@ -4078,7 +4111,7 @@ admin_container_name() {
 
 admin_next_file() {
   local dir=$1 name
-  for name in update.request restart.request recreate.request prune-preview.request prune.request; do
+  for name in check.request update.request restart.request recreate.request prune-preview.request prune.request; do
     if [[ -f "$dir/$name" ]]; then
       printf '%s\n' "$dir/$name"
       return 0
@@ -4108,8 +4141,16 @@ admin_apply_one() {
   WEBTOP_ADMIN_RUN=1
   export WEBTOP_ADMIN_ACTION WEBTOP_ADMIN_TARGET WEBTOP_ADMIN_CN
   export WEBTOP_ADMIN_BEFORE WEBTOP_ADMIN_STARTED WEBTOP_ADMIN_RUN
+  if [[ "$action" == "check" ]] && admin_check_recent; then
+    note_update "admin check skipped; cached result kept"
+    health_log_line admin check "$WEBTOP_ADMIN_STARTED" "state=skipped cn=${cn}"
+    return 0
+  fi
   admin_mark_run running ""
   case "$action" in
+    check)
+      admin_run_version_check || rc=$?
+      ;;
     update)
       if [[ "${WEBTOP_ADMIN_SKIP_APPLY:-}" == "1" ]]; then
         admin_mark_run success ""
@@ -4171,8 +4212,8 @@ cmd_admin_requests() {
   local dir file
   dir=$(admin_dir)
   mkdir -p "$dir/requests" || return 1
-  exec 7>>"$dir/update.lock"
-  if ! flock -n 7; then
+  exec 6>>"$dir/update.lock"
+  if ! flock -n 6; then
     info "관리 작업이 이미 실행 중입니다."
     return 0
   fi
@@ -4215,6 +4256,7 @@ EOF
 Description=Watch webtop admin update requests
 
 [Path]
+PathExists=${dir}/requests/check.request
 PathExists=${dir}/requests/update.request
 PathExists=${dir}/requests/restart.request
 PathExists=${dir}/requests/recreate.request
