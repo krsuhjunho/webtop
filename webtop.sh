@@ -93,6 +93,7 @@ OPT_MODE=""
 OPT_CONSTRAINTS=()
 OPT_PROFILE=""
 OPT_VARIANT=""
+MENU_REV=""
 
 if [[ -t 1 ]]; then
   C_RED=$'\033[1;31m'
@@ -163,7 +164,11 @@ usage() {
   cat <<'EOF'
 사용법: ./webtop.sh [명령] [옵션]
 
-인자 없이 실행하면 번호 메뉴가 나옵니다.
+인자 없이 실행하면 기능별 번호 메뉴가 나옵니다.
+  1 상태/모니터링   2 스택 관리   3 인증서/접근
+  4 업데이트/유지보수   5 설치/초기 설정   0 종료
+  하위 메뉴에서 0 이나 Enter 는 메인으로 돌아갑니다.
+  메인에서 3.1 처럼 그룹.번호를 누르면 그 항목을 바로 실행합니다.
 
 명령:
   precheck              사전 점검
@@ -3994,98 +3999,278 @@ cmd_install() {
   ok "자동 설치가 끝났습니다."
 }
 
-draw_menu() {
+menu_header() {
+  if [[ -z "$MENU_REV" ]]; then
+    MENU_REV=$(version_script_rev)
+  fi
   printf '\n%s======== Webtop 관리 ========%s\n' "$C_CYAN" "$C_OFF"
-  cat <<'EOF'
- 1) 사전 점검
- 2) 초기 설정
- 3) CA 생성
- 4) 서버 인증서 발급
- 5) 클라이언트 인증서 발급
- 6) 클라이언트 인증서 목록
- 7) 클라이언트 인증서 폐기
- 8) 스택 시작
- 9) 스택 중지
-10) 스택 재시작
-11) 상태
-12) 로그 보기
-13) 접속 로그 보기
-14) 이미지 업데이트
-15) 전체 자동 설치
-16) 업데이트 확인
-17) 주간 자동 확인
-18) 관리자 인증서 발급
-19) 일회용 등록 링크
-20) GeoIP 상태
-21) GeoIP IP 시험
-22) 성능 프로파일
-23) 데스크톱 변형
-24) 파일 브라우저
-25) 스크립트 업데이트
- 0) 종료
-EOF
+  info "webtop ${MENU_REV} · $(version_variant) · $(version_cache_word)"
 }
 
-menu_once() {
-  local choice=$1
-  case "$choice" in
-    1) cmd_precheck || true ;;
-    2) cmd_env || true ;;
-    3) cmd_ca || true ;;
-    4) cmd_server || true ;;
-    5) cmd_client || true ;;
-    6) cmd_list || true ;;
-    7) cmd_revoke || true ;;
-    8) cmd_start || true ;;
-    9) cmd_stop || true ;;
-    10) cmd_restart || true ;;
-    11) cmd_status || true ;;
-    12) OPT_SERVICE=""; cmd_logs || true ;;
-    13) OPT_NAME=""; cmd_access || true ;;
-    14) cmd_update || true ;;
-    15) cmd_install || true ;;
-    16) cmd_check_update || true ;;
-    17) cmd_cron_menu || true ;;
-    18) cmd_admin_client || true ;;
-    19) cmd_enroll || true ;;
-    20) cmd_geo_status || true ;;
-    21) OPT_NAME=""; cmd_geo_test || true ;;
-    22) cmd_profile || true ;;
-    23) OPT_VARIANT=""; OPT_NAME=""; cmd_variant || true ;;
-    24)
-      OPT_NAME=""
-      if [[ "$NONINTERACTIVE" -eq 0 ]]; then
-        OPT_NAME=$(prompt "파일 브라우저 (on/off/status/password)" "status")
-      fi
-      cmd_filebrowser || true
+menu_draw_main() {
+  menu_header
+  cat <<'EOF'
+ 1) 상태/모니터링
+ 2) 스택 관리
+ 3) 인증서/접근
+ 4) 업데이트/유지보수
+ 5) 설치/초기 설정
+ 0) 종료
+EOF
+  info "바로 실행: 3.1 처럼 그룹.번호"
+}
+
+menu_draw_group() {
+  menu_header
+  case "$1" in
+    1)
+      printf '%s상태/모니터링%s\n' "$C_CYAN" "$C_OFF"
+      cat <<'EOF'
+ 1) 상태
+ 2) 로그 보기
+ 3) 접속 로그
+ 4) GeoIP 상태
+ 5) GeoIP IP 시험
+ 0) 뒤로
+EOF
       ;;
-    25) cmd_self_update self || true ;;
-    0|q|Q|exit) return 10 ;;
-    "") ;;
-    *) err "없는 번호입니다: ${choice}" ;;
+    2)
+      printf '%s스택 관리%s\n' "$C_CYAN" "$C_OFF"
+      cat <<'EOF'
+ 1) 시작
+ 2) 중지
+ 3) 재시작
+ 4) 성능 프로파일
+ 5) 데스크톱 변형
+ 6) 파일 브라우저
+ 0) 뒤로
+EOF
+      ;;
+    3)
+      printf '%s인증서/접근%s\n' "$C_CYAN" "$C_OFF"
+      cat <<'EOF'
+ 1) 일회용 등록 링크
+ 2) 클라이언트 발급
+ 3) 목록
+ 4) 폐기
+ 5) 관리자 인증서
+ 6) 서버 인증서
+ 7) CA 생성
+ 0) 뒤로
+EOF
+      ;;
+    4)
+      printf '%s업데이트/유지보수%s\n' "$C_CYAN" "$C_OFF"
+      cat <<'EOF'
+ 1) 업데이트 확인
+ 2) 셀프 업데이트
+ 3) 이미지 업데이트
+ 4) 스크립트 업데이트
+ 5) 주간 자동 확인
+ 6) 로그 로테이션
+ 7) 로그인 체크 설정
+ 0) 뒤로
+EOF
+      ;;
+    5)
+      printf '%s설치/초기 설정%s\n' "$C_CYAN" "$C_OFF"
+      cat <<'EOF'
+ 1) 사전 점검
+ 2) 초기 설정
+ 3) 전체 자동 설치
+ 0) 뒤로
+EOF
+      ;;
+    *) return 1 ;;
   esac
-  return 0
+}
+
+menu_norm() {
+  local raw=$1
+  raw=${raw//[[:space:]]/}
+  printf '%s' "$raw"
+}
+
+menu_confirm() {
+  local answer
+  answer=$(prompt "$1 (y/N)" "N")
+  [[ "$answer" == "y" || "$answer" == "Y" ]]
+}
+
+menu_reset_opts() {
+  OPT_SERVICE=""
+  OPT_NAME=""
+  OPT_VARIANT=""
+  OPT_PROFILE=""
+  OPT_FOLLOW=0
+  OPT_ERRORS=0
+  OPT_SINCE=""
+  OPT_UNTIL=""
+  OPT_RANGES=0
+  OPT_YES=0
+  OPT_CHECK=0
+}
+
+menu_stop() {
+  if ! menu_confirm "스택을 중지할까요?"; then
+    info "취소했습니다."
+    return 0
+  fi
+  cmd_stop || true
+}
+
+menu_ca() {
+  if ca_exists; then
+    warn "CA가 이미 있습니다. 이 메뉴는 기존 CA 를 바꾸지 않습니다."
+    warn "CA 를 바꾸면 서버와 모든 클라이언트 인증서를 다시 발급해야 합니다."
+    if ! menu_confirm "그래도 진행할까요?"; then
+      info "취소했습니다."
+      return 0
+    fi
+  fi
+  cmd_ca || true
+}
+
+menu_filebrowser() {
+  OPT_NAME=$(prompt "파일 브라우저 (on/off/status/password)" "status")
+  cmd_filebrowser || true
+}
+
+menu_self_and_image() {
+  info "저장소와 이미지를 차례로 확인합니다."
+  cmd_self_update auto || true
+  cmd_update || true
+}
+
+menu_login_set_mode() {
+  local mode=$1
+  require_env_file || return 0
+  env_set LOGIN_CHECK "$mode" || return 0
+  ok "LOGIN_CHECK=${mode}"
+}
+
+menu_login_set_interval() {
+  local hours current
+  require_env_file || return 0
+  current=$(env_get LOGIN_CHECK_INTERVAL)
+  current=${current:-6}
+  hours=$(prompt "확인 간격(시간)" "$current")
+  if [[ ! "$hours" =~ ^[0-9]+$ || "$hours" -lt 1 ]]; then
+    err "간격은 1 이상의 숫자여야 합니다."
+    return 0
+  fi
+  env_set LOGIN_CHECK_INTERVAL "$hours" || return 0
+  ok "LOGIN_CHECK_INTERVAL=${hours}"
+}
+
+menu_login_settings() {
+  local choice
+  cmd_login_status || true
+  choice=$(prompt "1=prompt 2=notify 3=off 4=설치 5=제거 6=간격 0=돌아가기" "0")
+  case "$choice" in
+    1) menu_login_set_mode prompt ;;
+    2) menu_login_set_mode notify ;;
+    3) menu_login_set_mode off ;;
+    4) cmd_login_install || true ;;
+    5) cmd_login_uninstall || true ;;
+    6) menu_login_set_interval ;;
+    *) info "돌아갑니다." ;;
+  esac
+}
+
+menu_run() {
+  menu_reset_opts
+  case "$1" in
+    1.1) cmd_status || true ;;
+    1.2) cmd_logs || true ;;
+    1.3) cmd_access || true ;;
+    1.4) cmd_geo_status || true ;;
+    1.5) cmd_geo_test || true ;;
+    2.1) cmd_start || true ;;
+    2.2) menu_stop ;;
+    2.3) cmd_restart || true ;;
+    2.4) cmd_profile || true ;;
+    2.5) cmd_variant || true ;;
+    2.6) menu_filebrowser ;;
+    3.1) cmd_enroll || true ;;
+    3.2) cmd_client || true ;;
+    3.3) cmd_list || true ;;
+    3.4) cmd_revoke || true ;;
+    3.5) cmd_admin_client || true ;;
+    3.6) cmd_server || true ;;
+    3.7) menu_ca ;;
+    4.1) cmd_check_update || true ;;
+    4.2) menu_self_and_image ;;
+    4.3) cmd_update || true ;;
+    4.4) cmd_self_update self || true ;;
+    4.5) cmd_cron_menu || true ;;
+    4.6) logs_rotate || true ;;
+    4.7) menu_login_settings ;;
+    5.1) cmd_precheck || true ;;
+    5.2) cmd_env || true ;;
+    5.3) cmd_install || true ;;
+    *) return 1 ;;
+  esac
+}
+
+menu_read() {
+  local choice
+  if ! read -r -p "번호: " choice; then
+    printf '\n' >&2
+    return 1
+  fi
+  menu_norm "$choice"
+}
+
+menu_submenu() {
+  local group=$1 choice
+  while true; do
+    menu_draw_group "$group" || return 0
+    if ! choice=$(menu_read); then
+      [[ -t 0 ]] || return 0
+      continue
+    fi
+    case "$choice" in
+      ""|0|q|Q) return 0 ;;
+    esac
+    if ! menu_run "${group}.${choice}"; then
+      err "없는 번호입니다: ${choice}"
+      continue
+    fi
+    pause
+  done
 }
 
 menu_loop() {
-  local choice rc
+  local choice group
   while true; do
-    draw_menu
-    if ! read -r -p "번호: " choice; then
-      printf '\n'
-      if [[ ! -t 0 ]]; then
-        return 0
-      fi
+    menu_draw_main
+    if ! choice=$(menu_read); then
+      [[ -t 0 ]] || return 0
       continue
     fi
-    menu_once "$choice"
-    rc=$?
-    if [[ "$rc" -eq 10 ]]; then
-      info "종료합니다."
-      return 0
-    fi
-    [[ "$choice" == "0" ]] && return 0
-    pause
+    case "$choice" in
+      "" ) continue ;;
+      0|q|Q|exit)
+        info "종료합니다."
+        return 0
+        ;;
+      [1-5])
+        menu_submenu "$choice"
+        ;;
+      [1-5].*)
+        if ! menu_run "$choice"; then
+          err "없는 번호입니다: ${choice}"
+          continue
+        fi
+        pause
+        group=${choice%%.*}
+        menu_submenu "$group"
+        ;;
+      *)
+        err "없는 번호입니다: ${choice}"
+        ;;
+    esac
   done
 }
 
