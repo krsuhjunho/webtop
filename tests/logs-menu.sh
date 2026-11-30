@@ -75,6 +75,8 @@ export FAKE_DOCKER_STATE="$tmp/state"
 export WEBTOP_ACCESS_LOG="$tmp/logs/access.log"
 export WEBTOP_CERTADMIN_LOG="$tmp/logs/certadmin.log"
 export WEBTOP_UPDATE_LOG="$tmp/logs/update.log"
+export WEBTOP_NGINX_ERROR_LOG="$tmp/logs/error.log"
+export WEBTOP_LOGIN_CACHE="$tmp/logs/login-check.cache"
 
 run_cmd() {
   bash "$ROOT/webtop.sh" "$@"
@@ -137,8 +139,22 @@ printf '%s\n' "$out" | grep -q 'update ran' || fail "update log missing"
 out=$(run_cmd access-log nope 2>&1) && fail "bad log kind exited 0"
 printf '%s\n' "$out" | grep -q 'access, certadmin, update' || fail "bad log kind had no error"
 
+# Numbered sources work without a menu when stdout is not a terminal.
+printf '%s\n' "$sample" > "$tmp/logs/access.log"
+out=$(run_cmd logs 3 2>&1) || fail "logs 3 failed"
+printf '%s\n' "$out" | grep -q 'country=KR  cn=laptop  GET /admin/  status=200' || fail "logs 3 did not format access: $out"
+printf '%s\n' "$out" | grep -q 'ip=1.2.3.4' || fail "logs 3 missed the client IP"
+out=$(run_cmd logs 4 2>&1) && fail "missing error log exited 0"
+printf '%s\n' "$out" | grep -q 'error.log' || fail "missing error log did not name the file"
+out=$(run_cmd logs 6 2>&1) && fail "stopped filebrowser exited 0"
+printf '%s\n' "$out" | grep -q 'filebrowser' || fail "filebrowser message was unclear"
+printf 'status=500 uri="/enroll/"\n' >> "$tmp/logs/access.log"
+out=$(run_cmd logs 9 --errors 2>&1) || fail "logs errors failed"
+printf '%s\n' "$out" | grep -q 'status=500' || fail "errors view missed HTTP 500"
+printf '%s\n' "$out" | grep -q 'status=200' && fail "errors view kept HTTP 200"
+
 # Interactive menu: 12 follows until Ctrl+C, then the menu returns.
-touch "$tmp/state/webtop-nginx.running"
+touch "$tmp/state/webtop.running" "$tmp/state/webtop-nginx.running"
 printf '%s\n' "$sample" > "$tmp/logs/access.log"
 python3 - "$ROOT/webtop.sh" <<'PY' || fail "interactive ctrl-c did not return to the menu"
 import os, pty, select, sys, time, fcntl, termios
@@ -188,14 +204,20 @@ def wait_for(text, sec):
 if not wait_for("번호:", 3):
     raise SystemExit("no menu")
 os.write(master, b"12\n")
-if not wait_for("서비스", 3):
-    raise SystemExit("no service prompt")
-os.write(master, b"nginx\n")
+if not wait_for("전체 컨테이너", 3):
+    raise SystemExit("no logs menu")
+os.write(master, b"2\n")
+if not wait_for("실시간", 3):
+    raise SystemExit("no view menu")
+os.write(master, b"2\n")
 if not wait_for("Ctrl+C", 3):
     raise SystemExit("no ctrl-c hint")
-if not wait_for("following webtop-nginx", 3):
+if not wait_for("following webtop", 3):
     raise SystemExit("did not follow")
 os.write(master, b"\x03")
+if not wait_for("전체 컨테이너", 3):
+    raise SystemExit("ctrl-c did not return to the logs menu")
+os.write(master, b"0\n")
 if not wait_for("Enter를 누르면 메뉴로", 3):
     raise SystemExit("ctrl-c did not return to the pause prompt")
 os.write(master, b"\n")
