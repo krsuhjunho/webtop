@@ -196,7 +196,7 @@ webtop status
 
 root 가 아니면 링크를 만들지 않고 sudo 예를 출력합니다. `link 다른이름` 이면 `/usr/local/bin/다른이름` 이 됩니다. `cron-install` 은 링크가 아니라 저장소 안의 절대 경로를 crontab 에 넣습니다.
 
-인자 없이 실행하면 한국어 번호 메뉴가 반복되고, 작업을 마친 뒤 Enter 로 메뉴에 돌아옵니다. 같은 일을 명령으로도 실행할 수 있습니다. `./webtop.sh logs`(또는 `log`)를 터미널에서 인자 없이 실행하면 로그 번호 메뉴가 나옵니다. 대상을 고른 뒤 최근 100줄, 실시간, 최근 1시간, less 중 하나를 고릅니다. Ctrl+C 는 스크립트를 끝내지 않고 로그 메뉴로 돌아옵니다. 파일 브라우저가 꺼져 있으면 그 항목은 흐리게 표시되고 선택해도 열지 않습니다. 스크립트에서는 `./webtop.sh logs 3`, `./webtop.sh logs nginx -n 50`, `./webtop.sh logs access --since 1h --errors` 처럼 번호나 이름을 줍니다. 접속 로그는 `deploy/logs/access.log` 의 기록(등록 토큰은 이미 가려져 있음)을 시간(JST), IP, 국가, 요청, 상태로 보여 줍니다. 컨테이너가 없거나 파일이 없으면 경로와 함께 오류를 냅니다.
+인자 없이 실행하면 한국어 번호 메뉴가 반복되고, 작업을 마친 뒤 Enter 로 메뉴에 돌아옵니다. 같은 일을 명령으로도 실행할 수 있습니다. `./webtop.sh logs`(또는 `log`)를 터미널에서 인자 없이 실행하면 로그 번호 메뉴가 나옵니다. 대상을 고른 뒤 최근 100줄, 실시간, 최근 1시간, less 중 하나를 고릅니다. Ctrl+C 는 스크립트를 끝내지 않고 로그 메뉴로 돌아옵니다. 파일 브라우저가 꺼져 있으면 그 항목은 흐리게 표시되고 선택해도 열지 않습니다. 스크립트에서는 `./webtop.sh logs 3`, `./webtop.sh logs nginx -n 50`, `./webtop.sh logs access --since '2026-11-30 14:00' --until '15:00'`, `./webtop.sh logs --ranges` 처럼 번호나 이름을 줍니다. 메뉴의 시간 범위는 오늘, 어제, 최근 1·6·24시간과 직접 입력입니다. 가진 데이터 밖이면 기간을 보여 주고 빈 결과를 내지 않습니다. 각 항목 옆에는 가장 오래된 줄과 가장 새로운 줄의 시각(JST)이 나옵니다. 접속 로그는 `deploy/logs/access.log` 의 기록(등록 토큰은 이미 가려져 있음)을 시간(JST), IP, 국가, 요청, 상태로 보여 줍니다. 컨테이너가 없거나 파일이 없으면 경로와 함께 오류를 냅니다.
 
 ```bash
 ./webtop.sh                  # 메뉴
@@ -398,7 +398,7 @@ Nginx 접근 로그는 `deploy/logs` 에 쌓입니다.
 
 국가가 비어 있고 `private=1` 이면 사설망입니다. `verify` 는 성공 시 `SUCCESS` 입니다.
 
-로테이션 예시는 `deploy/logrotate.example` 입니다. 경로를 고친 뒤 호스트 `/etc/logrotate.d/` 에 두고, `postrotate` 의 `nginx -s reopen` 이 로그 파일을 다시 열게 합니다.
+`access.log`, `error.log`, `stream.log` 는 기본으로 회전되지 않습니다. `./webtop.sh logs rotate` 가 하루가 지났거나 20MB 를 넘긴 파일을 돌리고, 직전 파일은 다음 회전에 gzip 합니다. 14개까지 두고, 실행 중인 nginx 에는 `nginx -s reopen` 을 보냅니다. `cron-install` 과 root 의 `link` 는 매일 04:15 에 이 명령을 넣습니다. 이미 cron 만 있는 서버는 `cron-install` 을 다시 실행하세요. 주간 `auto-update` 도 한 번 회전을 시도합니다. 같은 설정의 logrotate 예시는 `deploy/logrotate.example` 입니다.
 
 ## 업데이트
 
