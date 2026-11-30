@@ -1241,6 +1241,11 @@ cmd_revoke() {
   fi
 }
 
+cmd_admin_hint() {
+  show_access_url
+  info "관리 화면은 그 주소의 /admin/ 입니다. 관리자 인증서가 필요하고, 보기만 됩니다."
+}
+
 show_access_url() {
   local port host cn subject
   port=$(https_port_configured)
@@ -1267,6 +1272,7 @@ cmd_start() {
   offer_fix_root_ids || return 1
   compose up -d --build
   show_access_url
+  admin_collect || true
 }
 
 cmd_stop() {
@@ -3904,9 +3910,84 @@ health_targets() {
   printf '%s\n' webtop webtop-nginx webtop-certadmin
 }
 
+admin_export_one() {
+  local name=$1 dest tmp size
+  dest="${WEBTOP_ADMIN_DIR:-$ROOT/deploy/logs/admin}/containers/${name}.log"
+  mkdir -p "$(dirname "$dest")"
+  tmp=$(mktemp "${dest}.XXXXXX")
+  if ! docker logs --timestamps --tail 200 "$name" 2>&1 | python3 "$ROOT/deploy/certadmin/dashboard.py" --redact >"$tmp"; then
+    rm -f "$tmp"
+    return 0
+  fi
+  size=$(stat -c %s "$tmp" 2>/dev/null || echo 0)
+  if [[ "$size" -gt 131072 ]]; then
+    tail -c 131072 "$tmp" >"${tmp}.cut"
+    mv -f "${tmp}.cut" "$tmp"
+  fi
+  mv -f "$tmp" "$dest"
+}
+
+admin_collect() {
+  local dir meta rows name line status health oom restarts started pct low
+  local -A cpu_of=() mem_of=()
+  if ! have python3; then
+    warn "python3 가 없어 관리 화면 스냅샷을 쓰지 않습니다."
+    return 0
+  fi
+  dir=${WEBTOP_ADMIN_DIR:-$ROOT/deploy/logs/admin}
+  mkdir -p "$dir/containers" || return 0
+  meta=$(mktemp "$dir/meta.XXXXXX")
+  rows=$(mktemp "$dir/rows.XXXXXX")
+  pct=$(disk_free_pct "$ROOT" || true)
+  low=0
+  if [[ "$pct" =~ ^[0-9]+$ && "$pct" -lt 15 ]]; then
+    low=1
+  fi
+  ensure_resource_env
+  {
+    printf 'generated=%s\n' "$(health_stamp)"
+    printf 'disk_free_pct=%s\n' "${pct:-}"
+    printf 'disk_low=%s\n' "$low"
+    printf 'rev=%s\n' "$(version_script_rev)"
+    printf 'variant=%s\n' "$(version_variant)"
+    printf 'update=%s\n' "$(version_cache_word)"
+    printf 'limit_webtop=%s\n' "${WEBTOP_MEM_LIMIT:-}"
+    printf 'limit_nginx=%s\n' "${NGINX_MEM_LIMIT:-}"
+    printf 'limit_certadmin=%s\n' "${CERTADMIN_MEM_LIMIT:-}"
+  } >"$meta"
+  if have docker; then
+    local -a present=()
+    for name in webtop webtop-nginx webtop-certadmin webtop-filebrowser webtop-geoipupdate; do
+      line=$(docker inspect -f '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.OOMKilled}}|{{.RestartCount}}|{{.State.StartedAt}}' "$name" 2>/dev/null || true)
+      [[ -n "$line" ]] || continue
+      present+=("$name")
+      printf '%s\n' "$line" >"$dir/containers/${name}.state"
+    done
+    if [[ ${#present[@]} -gt 0 ]]; then
+      while IFS='|' read -r name cpu mem; do
+        [[ -n "$name" && -n "$cpu" && -n "$mem" ]] || continue
+        cpu_of[$name]=$cpu
+        mem_of[$name]=$mem
+      done < <(docker stats --no-stream --format '{{.Name}}|{{.CPUPerc}}|{{.MemUsage}}' "${present[@]}" 2>/dev/null || true)
+    fi
+    for name in "${present[@]}"; do
+      IFS='|' read -r status health oom restarts started <"$dir/containers/${name}.state"
+      printf '%s|%s|%s|%s|%s|%s|%s|%s\n' \
+        "$name" "$status" "$health" "$oom" "$restarts" "$started" \
+        "${cpu_of[$name]:-}" "${mem_of[$name]:-}" >>"$rows"
+      rm -f "$dir/containers/${name}.state"
+      admin_export_one "$name" || true
+    done
+  fi
+  python3 "$ROOT/deploy/certadmin/dashboard.py" --build-status "$dir" "$meta" "$rows" \
+    || warn "관리 화면 스냅샷을 쓰지 못했습니다."
+  rm -f "$meta" "$rows"
+}
+
 cmd_health_watch() {
   local name line status health oom restarts started output since count max
   if ! have docker; then
+    admin_collect || true
     err "docker 가 없습니다."
     return 1
   fi
@@ -3948,6 +4029,7 @@ cmd_health_watch() {
       warn "${name} 재시작에 실패했습니다."
     fi
   done < <(health_targets)
+  admin_collect || true
 }
 
 cmd_health() {
@@ -3984,6 +4066,7 @@ cmd_health() {
       warn "${name}: OOMKilled"
     fi
   done < <(health_targets)
+  admin_collect || true
 }
 
 prune_repo_ours() {
@@ -4386,6 +4469,7 @@ menu_draw_group() {
  4) GeoIP 상태
  5) GeoIP IP 시험
  6) 헬스 상태
+ 7) 관리 화면 (/admin/)
  0) 뒤로
 EOF
       ;;
@@ -4555,6 +4639,7 @@ menu_run() {
     1.4) cmd_geo_status || true ;;
     1.5) cmd_geo_test || true ;;
     1.6) cmd_health || true ;;
+    1.7) cmd_admin_hint || true ;;
     2.1) cmd_start || true ;;
     2.2) menu_stop ;;
     2.3) cmd_restart || true ;;
