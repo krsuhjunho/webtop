@@ -113,10 +113,22 @@ assert text.startswith("action=update\n")
 assert "cn=laptop\n" in text
 assert "SECRET" not in text
 assert dashboard.submit_update("laptop") == "pending"
+assert dashboard.submit_action("restart", "laptop", "nginx") == "pending"
+os.remove(os.path.join(os.environ["ADMIN_REQUESTS"], "update.request"))
+assert dashboard.submit_action("restart", "laptop", "not-a-container") == "invalid"
+assert dashboard.submit_action("restart", "laptop", "nginx") == "queued"
+restart = open(os.path.join(os.environ["ADMIN_REQUESTS"], "restart.request"), encoding="utf-8").read()
+assert restart.startswith("action=restart\n")
+assert "target=nginx\n" in restart
+os.remove(os.path.join(os.environ["ADMIN_REQUESTS"], "restart.request"))
+page = dashboard.page_actions("token")
+assert "재시작 요청" in page
+assert "스택 재생성" in page
+assert "정리 미리보기" in page
+assert "연결이 끊겼습니다" in page
 status = os.path.join(os.environ["ADMIN_DATA"], "update-status.json")
 with open(status, "w", encoding="utf-8") as handle:
     handle.write('{"state":"running"}\n')
-os.remove(os.path.join(os.environ["ADMIN_REQUESTS"], "update.request"))
 assert dashboard.submit_update("laptop") == "running"
 print("dashboard checks ok")
 PY
@@ -142,6 +154,38 @@ assert "secret" not in json.dumps(data)
 PY
 grep -q 'state=success' "$tmp/hostadmin/update-run.log" || fail "run log missed success"
 grep -q 'reason=update ' "$tmp/host-health.log" || fail "health log missed the request"
+printf 'action=restart\nat=2026-11-30T10:00:00+0900\ncn=laptop\ntarget=evil\n' >"$tmp/hostadmin/requests/restart.request"
+bash "$ROOT/webtop.sh" admin-requests >/dev/null 2>&1 && fail "bad restart target was accepted"
+grep -q 'evil' "$tmp/host-health.log" "$tmp/host-update.log" && fail "bad target was logged"
+printf 'action=restart\nat=2026-11-30T10:00:00+0900\ncn=laptop\ntarget=nginx\n' >"$tmp/hostadmin/requests/restart.request"
+bash "$ROOT/webtop.sh" admin-requests >/dev/null || fail "restart request was not accepted"
+python3 - "$tmp/hostadmin/update-status.json" <<'PY' || fail "restart status missing"
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert data["state"] == "success", data
+assert data["action"] == "restart"
+assert data["target"] == "nginx"
+PY
+grep -q 'requests/restart.request' "$ROOT/webtop.sh" || fail "path unit does not watch restart requests"
+mkdir -p "$tmp/bin" "$tmp/prune"
+cat >"$tmp/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+set -u
+if [[ "${1:-}" == "ps" ]]; then
+  exit 0
+fi
+if [[ "${1:-}" == "image" && "${2:-}" == "ls" ]]; then
+  printf '%s\n' 'sha256:old ghcr.io/krsuhjunho/webtop old'
+  printf '%s\n' 'sha256:other library/nginx latest'
+  exit 0
+fi
+exit 1
+EOF
+chmod 755 "$tmp/bin/docker"
+printf 'action=prune-preview\nat=2026-11-30T10:00:00+0900\ncn=laptop\n' >"$tmp/hostadmin/requests/prune-preview.request"
+PATH="$tmp/bin:$PATH" env -u WEBTOP_ADMIN_SKIP_APPLY bash "$ROOT/webtop.sh" admin-requests >/dev/null || fail "prune preview failed"
+grep -q 'sha256:old' "$tmp/hostadmin/prune-preview.txt" || fail "preview missed our old image"
+grep -q 'library/nginx' "$tmp/hostadmin/prune-preview.txt" && fail "preview listed another project"
 
 if [[ "$FAIL" -ne 0 ]]; then
   printf 'admin dashboard regression failed\n' >&2

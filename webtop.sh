@@ -4018,26 +4018,28 @@ admin_mark_run() {
   have python3 || return 0
   python3 "$ROOT/deploy/certadmin/dashboard.py" --write-run-status \
     "$dir" "$state" "$started" "$finished" "$before" "$after" "${WEBTOP_ADMIN_CN:-}" "$error" \
+    "${WEBTOP_ADMIN_ACTION:-}" "${WEBTOP_ADMIN_TARGET:-}" \
     || warn "업데이트 상태를 쓰지 못했습니다."
-  health_log_line admin update "$started" "state=${state} cn=${WEBTOP_ADMIN_CN:-}"
-  note_update "admin update state=${state} cn=${WEBTOP_ADMIN_CN:-}"
+  health_log_line admin "${WEBTOP_ADMIN_ACTION:-update}" "$started" \
+    "state=${state} target=${WEBTOP_ADMIN_TARGET:-none} cn=${WEBTOP_ADMIN_CN:-}"
+  note_update "admin action=${WEBTOP_ADMIN_ACTION:-update} state=${state} target=${WEBTOP_ADMIN_TARGET:-none} cn=${WEBTOP_ADMIN_CN:-}"
 }
 
 admin_parse_request() {
-  local file=$1 line key value action="" at="" cn="" n=0 size
+  local file=$1 line key value action="" at="" cn="" target="" n=0 size
   [[ -f "$file" ]] || return 1
   size=$(stat -c %s "$file" 2>/dev/null || echo 99999)
   [[ "$size" -le 512 ]] || return 1
   while IFS= read -r line || [[ -n "$line" ]]; do
     [[ -n "$line" ]] || continue
     n=$((n + 1))
-    [[ "$n" -le 3 ]] || return 1
+    [[ "$n" -le 4 ]] || return 1
     [[ "$line" == *=* ]] || return 1
     key=${line%%=*}
     value=${line#*=}
     case "$key" in
       action)
-        [[ -z "$action" && "$value" == "update" ]] || return 1
+        [[ -z "$action" && "$value" =~ ^(update|restart|recreate|prune-preview|prune)$ ]] || return 1
         action=$value
         ;;
       at)
@@ -4048,56 +4050,144 @@ admin_parse_request() {
         [[ -z "$cn" && "$value" =~ ^[A-Za-z0-9._@-]{1,64}$ ]] || return 1
         cn=$value
         ;;
+      target)
+        [[ -z "$target" && "$value" =~ ^(webtop|nginx|certadmin|filebrowser)$ ]] || return 1
+        target=$value
+        ;;
       *) return 1 ;;
     esac
   done <"$file"
   [[ -n "$action" && -n "$at" && -n "$cn" ]] || return 1
-  printf '%s\n' "$cn"
-}
-
-cmd_admin_requests() {
-  local dir file cn rc=0
-  dir=$(admin_dir)
-  file="$dir/requests/update.request"
-  mkdir -p "$dir/requests" || return 1
-  exec 7>>"$dir/update.lock"
-  if ! flock -n 7; then
-    info "업데이트 요청 처리가 이미 실행 중입니다."
-    return 0
-  fi
-  [[ -f "$file" ]] || return 0
-  if [[ -f "$dir/update-status.json" ]] && grep -q '"state": "running"' "$dir/update-status.json"; then
-    WEBTOP_ADMIN_CN=${WEBTOP_ADMIN_CN:-}
-    WEBTOP_ADMIN_STARTED=${WEBTOP_ADMIN_STARTED:-}
-    WEBTOP_ADMIN_BEFORE=${WEBTOP_ADMIN_BEFORE:-}
-    export WEBTOP_ADMIN_CN WEBTOP_ADMIN_STARTED WEBTOP_ADMIN_BEFORE
-    admin_mark_run failed "previous run stopped"
-  fi
-  if ! cn=$(admin_parse_request "$file"); then
-    rm -f "$file"
-    note_update "admin update rejected invalid request"
-    health_log_line admin update-rejected "-" "invalid request removed"
+  if [[ "$action" == "restart" ]]; then
+    [[ -n "$target" ]] || return 1
+  elif [[ -n "$target" ]]; then
     return 1
   fi
+  printf '%s\n%s\n%s\n' "$action" "$target" "$cn"
+}
+
+admin_container_name() {
+  case "$1" in
+    webtop) printf 'webtop' ;;
+    nginx) printf 'webtop-nginx' ;;
+    certadmin) printf 'webtop-certadmin' ;;
+    filebrowser) printf 'webtop-filebrowser' ;;
+    *) return 1 ;;
+  esac
+}
+
+admin_next_file() {
+  local dir=$1 name
+  for name in update.request restart.request recreate.request prune-preview.request prune.request; do
+    if [[ -f "$dir/$name" ]]; then
+      printf '%s\n' "$dir/$name"
+      return 0
+    fi
+  done
+  return 1
+}
+
+admin_apply_one() {
+  local file=$1 dir parsed action target cn rc=0 container preview
+  dir=$(admin_dir)
+  if ! parsed=$(admin_parse_request "$file"); then
+    rm -f "$file"
+    note_update "admin request rejected"
+    health_log_line admin request-rejected "-" "invalid request removed"
+    return 1
+  fi
+  action=$(printf '%s\n' "$parsed" | sed -n '1p')
+  target=$(printf '%s\n' "$parsed" | sed -n '2p')
+  cn=$(printf '%s\n' "$parsed" | sed -n '3p')
   rm -f "$file"
+  WEBTOP_ADMIN_ACTION=$action
+  WEBTOP_ADMIN_TARGET=$target
   WEBTOP_ADMIN_CN=$cn
   WEBTOP_ADMIN_BEFORE=$(version_script_rev)
   WEBTOP_ADMIN_STARTED=$(health_stamp)
   WEBTOP_ADMIN_RUN=1
-  export WEBTOP_ADMIN_CN WEBTOP_ADMIN_BEFORE WEBTOP_ADMIN_STARTED WEBTOP_ADMIN_RUN
+  export WEBTOP_ADMIN_ACTION WEBTOP_ADMIN_TARGET WEBTOP_ADMIN_CN
+  export WEBTOP_ADMIN_BEFORE WEBTOP_ADMIN_STARTED WEBTOP_ADMIN_RUN
   admin_mark_run running ""
-  if [[ "${WEBTOP_ADMIN_SKIP_APPLY:-}" == "1" ]]; then
-    admin_mark_run success ""
-    return 0
-  fi
-  OPT_YES=1
-  cmd_self_update self || rc=$?
+  case "$action" in
+    update)
+      if [[ "${WEBTOP_ADMIN_SKIP_APPLY:-}" == "1" ]]; then
+        admin_mark_run success ""
+        return 0
+      fi
+      OPT_YES=1
+      cmd_self_update self || rc=$?
+      ;;
+    restart)
+      if [[ "${WEBTOP_ADMIN_SKIP_APPLY:-}" == "1" ]]; then
+        admin_mark_run success ""
+        return 0
+      fi
+      container=$(admin_container_name "$target") || rc=1
+      if [[ "$rc" -eq 0 ]]; then
+        docker restart --time 10 "$container" >/dev/null || rc=$?
+      fi
+      ;;
+    recreate)
+      if [[ "${WEBTOP_ADMIN_SKIP_APPLY:-}" == "1" ]]; then
+        admin_mark_run success ""
+        return 0
+      fi
+      cmd_stop || rc=$?
+      if [[ "$rc" -eq 0 ]]; then
+        cmd_start || rc=$?
+      fi
+      ;;
+    prune-preview)
+      if ! have docker; then
+        admin_mark_run failed "docker missing"
+        return 1
+      fi
+      preview=$(prune_collect || true)
+      printf '%s\n' "$preview" >"$dir/prune-preview.txt"
+      ;;
+    prune)
+      if [[ "${WEBTOP_ADMIN_SKIP_APPLY:-}" == "1" ]]; then
+        admin_mark_run success ""
+        return 0
+      fi
+      OPT_YES=1
+      prune_run apply || rc=$?
+      ;;
+    *)
+      admin_mark_run failed "bad action"
+      return 1
+      ;;
+  esac
   if [[ "$rc" -eq 0 ]]; then
     admin_mark_run success ""
   else
-    admin_mark_run failed "self-update exit ${rc}"
+    admin_mark_run failed "exit ${rc}"
   fi
   return "$rc"
+}
+
+cmd_admin_requests() {
+  local dir file
+  dir=$(admin_dir)
+  mkdir -p "$dir/requests" || return 1
+  exec 7>>"$dir/update.lock"
+  if ! flock -n 7; then
+    info "관리 작업이 이미 실행 중입니다."
+    return 0
+  fi
+  file=$(admin_next_file "$dir/requests") || return 0
+  if [[ -f "$dir/update-status.json" ]] && grep -q '"state": "running"' "$dir/update-status.json"; then
+    WEBTOP_ADMIN_CN=${WEBTOP_ADMIN_CN:-}
+    WEBTOP_ADMIN_STARTED=${WEBTOP_ADMIN_STARTED:-}
+    WEBTOP_ADMIN_BEFORE=${WEBTOP_ADMIN_BEFORE:-}
+    WEBTOP_ADMIN_ACTION=${WEBTOP_ADMIN_ACTION:-}
+    WEBTOP_ADMIN_TARGET=${WEBTOP_ADMIN_TARGET:-}
+    export WEBTOP_ADMIN_CN WEBTOP_ADMIN_STARTED WEBTOP_ADMIN_BEFORE
+    export WEBTOP_ADMIN_ACTION WEBTOP_ADMIN_TARGET
+    admin_mark_run failed "previous run stopped"
+  fi
+  admin_apply_one "$file"
 }
 
 admin_requests_cron_line() {
@@ -4126,6 +4216,10 @@ Description=Watch webtop admin update requests
 
 [Path]
 PathExists=${dir}/requests/update.request
+PathExists=${dir}/requests/restart.request
+PathExists=${dir}/requests/recreate.request
+PathExists=${dir}/requests/prune-preview.request
+PathExists=${dir}/requests/prune.request
 Unit=webtop-admin-requests.service
 
 [Install]
