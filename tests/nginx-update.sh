@@ -38,7 +38,12 @@ grep -q 'cron: "30 4 \* \* \*"' "$ROOT/.github/workflows/nginx.yml" \
   || fail "workflow is not daily"
 grep -q 'linux/arm64' "$ROOT/.github/workflows/nginx.yml" || fail "workflow missed arm64"
 grep -q 'pull_request' "$ROOT/.github/workflows/nginx.yml" || fail "workflow missed pull requests"
-grep -q 'FROM alpine:3.22' "$ROOT/deploy/nginx/Dockerfile" || fail "nginx base moved off 3.22"
+grep -q 'FROM alpine:latest' "$ROOT/deploy/nginx/Dockerfile" || fail "nginx base is not alpine:latest"
+grep -q 'alpine:latest' "$ROOT/.github/workflows/nginx.yml" || fail "workflow does not pull alpine:latest"
+if grep -R -n 'alpine:3.22' "$ROOT/deploy/nginx" "$ROOT/.github/workflows/nginx.yml" "$ROOT/README.md"; then
+  fail "alpine:3.22 is still referenced"
+fi
+grep -q 'nginx-config-check.sh' "$ROOT/.github/workflows/nginx.yml" || fail "workflow does not check our nginx config"
 
 case "$(uname -m)" in
   x86_64|amd64) arch=amd64 ;;

@@ -1,8 +1,8 @@
 name: Nginx image
 
-# Alpine 3.22 stays the base until 2027-05-01. Daily runs pick up security
-# patches for that branch. The image is published as ghcr.io/krsuhjunho/webtop:nginx
-# so it stays on the existing public package. A new package name would start private.
+# alpine:latest tracks the current stable release, including after 3.22 EOL.
+# Daily runs republish when that base or the apk set changes. The image is
+# published as ghcr.io/krsuhjunho/webtop:nginx on the existing public package.
 
 on:
   schedule:
@@ -15,12 +15,14 @@ on:
       - deploy/nginx/**
       - scripts/nginx-publish-decide.sh
       - scripts/nginx-publish-manifest.sh
+      - scripts/nginx-config-check.sh
       - .github/workflows/nginx.yml
   pull_request:
     paths:
       - deploy/nginx/**
       - scripts/nginx-publish-decide.sh
       - scripts/nginx-publish-manifest.sh
+      - scripts/nginx-config-check.sh
       - .github/workflows/nginx.yml
 
 permissions:
@@ -52,6 +54,9 @@ jobs:
             artifact: nginx-arm64
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tests/geo/go.mod
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         if: github.event_name != 'pull_request'
@@ -66,8 +71,8 @@ jobs:
         run: |
           set -euo pipefail
           source_tree=$(git rev-parse "HEAD:deploy/nginx")
-          docker pull alpine:3.22
-          alpine_digest=$(docker image inspect alpine:3.22 --format '{{index .RepoDigests 0}}')
+          docker pull alpine:latest
+          alpine_digest=$(docker image inspect alpine:latest --format '{{index .RepoDigests 0}}')
           build=(docker build --pull)
           if [ "$EVENT" = "schedule" ] || [ "$EVENT" = "workflow_dispatch" ]; then
             build+=(--no-cache)
@@ -80,14 +85,7 @@ jobs:
             deploy/nginx
           )
           "${build[@]}"
-          docker run --rm --entrypoint nginx webtop-nginx:measure -v
-          docker run --rm --entrypoint sh webtop-nginx:measure -c '
-            test -s /usr/lib/nginx/modules/ngx_http_geoip2_module.so
-            test -s /usr/lib/nginx/modules/ngx_stream_geoip2_module.so
-            grep -q ngx_http_geoip2_module /etc/nginx/modules/*http_geoip2.conf
-            grep -q ngx_stream_geoip2_module /etc/nginx/modules/*stream_geoip2.conf
-            nginx -t
-          '
+          scripts/nginx-config-check.sh webtop-nginx:measure
           packages=$(docker run --rm --entrypoint apk webtop-nginx:measure info -v | awk 'NF { print $1 }' | sort | paste -sd, -)
           [ -n "$packages" ]
           docker build --pull \

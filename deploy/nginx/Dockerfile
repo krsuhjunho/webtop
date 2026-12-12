@@ -1,8 +1,8 @@
-# 3.22 is still supported for security fixes until 2027-05-01.
-# nginx-mod-http-geoip2 and nginx-mod-stream-geoip2 are in Alpine main here.
-# Newer stables exist (3.23–3.25); stay on 3.22 so the daily rebuild only
-# picks up security patches, not an nginx major jump.
-FROM alpine:3.22
+# alpine:latest follows the current stable release. The daily workflow
+# republishes when this digest or the installed packages change, so security
+# fixes continue after Alpine 3.22's 2027-05-01 end of support.
+# nginx-mod-http-geoip2 and nginx-mod-stream-geoip2 are in Alpine main.
+FROM alpine:latest
 
 RUN apk add --no-cache \
       nginx \
