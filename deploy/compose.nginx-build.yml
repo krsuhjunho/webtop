@@ -1,0 +1,5 @@
+# Used when NGINX_BUILD=local, or when the GHCR nginx image is not present yet.
+services:
+  nginx:
+    image: webtop-nginx:local
+    build: ./nginx

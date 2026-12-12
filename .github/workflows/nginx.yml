@@ -1,0 +1,195 @@
+name: Nginx image
+
+# Alpine 3.22 stays the base until 2027-05-01. Daily runs pick up security
+# patches for that branch. The image is published as ghcr.io/krsuhjunho/webtop:nginx
+# so it stays on the existing public package. A new package name would start private.
+
+on:
+  schedule:
+    # Daily, after Alpine's usual security publishes. Not the Monday webtop build.
+    - cron: "30 4 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - deploy/nginx/**
+      - scripts/nginx-publish-decide.sh
+      - scripts/nginx-publish-manifest.sh
+      - .github/workflows/nginx.yml
+  pull_request:
+    paths:
+      - deploy/nginx/**
+      - scripts/nginx-publish-decide.sh
+      - scripts/nginx-publish-manifest.sh
+      - .github/workflows/nginx.yml
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: webtop-nginx-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/krsuhjunho/webtop
+  NGINX_TAG: nginx
+
+jobs:
+  build:
+    name: nginx ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            artifact: nginx-amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            artifact: nginx-arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and verify
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          source_tree=$(git rev-parse "HEAD:deploy/nginx")
+          docker pull alpine:3.22
+          alpine_digest=$(docker image inspect alpine:3.22 --format '{{index .RepoDigests 0}}')
+          build=(docker build --pull)
+          if [ "$EVENT" = "schedule" ] || [ "$EVENT" = "workflow_dispatch" ]; then
+            build+=(--no-cache)
+          fi
+          build+=(
+            --build-arg "NGINX_SOURCE=${source_tree}"
+            --build-arg "ALPINE_DIGEST=${alpine_digest}"
+            --build-arg "PACKAGE_FINGERPRINT=measuring"
+            -t webtop-nginx:measure
+            deploy/nginx
+          )
+          "${build[@]}"
+          docker run --rm --entrypoint nginx webtop-nginx:measure -v
+          docker run --rm --entrypoint sh webtop-nginx:measure -c '
+            test -s /usr/lib/nginx/modules/ngx_http_geoip2_module.so
+            test -s /usr/lib/nginx/modules/ngx_stream_geoip2_module.so
+            grep -q ngx_http_geoip2_module /etc/nginx/modules/*http_geoip2.conf
+            grep -q ngx_stream_geoip2_module /etc/nginx/modules/*stream_geoip2.conf
+            nginx -t
+          '
+          packages=$(docker run --rm --entrypoint apk webtop-nginx:measure info -v | awk 'NF { print $1 }' | sort | paste -sd, -)
+          [ -n "$packages" ]
+          docker build --pull \
+            --build-arg "NGINX_SOURCE=${source_tree}" \
+            --build-arg "ALPINE_DIGEST=${alpine_digest}" \
+            --build-arg "PACKAGE_FINGERPRINT=${packages}" \
+            -t webtop-nginx:ci \
+            deploy/nginx
+          local_fp="${source_tree}|${alpine_digest}|${packages}"
+          remote_fp=""
+          if docker pull "${IMAGE}:${NGINX_TAG}"; then
+            remote_source=$(docker image inspect "${IMAGE}:${NGINX_TAG}" --format '{{index .Config.Labels "io.webtop.nginx.source"}}')
+            remote_alpine=$(docker image inspect "${IMAGE}:${NGINX_TAG}" --format '{{index .Config.Labels "io.webtop.nginx.alpine"}}')
+            remote_packages=$(docker image inspect "${IMAGE}:${NGINX_TAG}" --format '{{index .Config.Labels "io.webtop.nginx.packages"}}')
+            remote_fp="${remote_source}|${remote_alpine}|${remote_packages}"
+          fi
+          set +e
+          scripts/nginx-publish-decide.sh "$EVENT" "$local_fp" "$remote_fp"
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            changed=1
+          elif [ "$status" -eq 2 ]; then
+            changed=0
+          else
+            exit "$status"
+          fi
+          echo "local fingerprint ${local_fp}"
+          echo "remote fingerprint ${remote_fp:-none}"
+          echo "changed ${changed}"
+          mkdir -p "${{ runner.temp }}/nginx-out"
+          printf '%s\n' "$changed" > "${{ runner.temp }}/nginx-out/changed"
+          if [ "$EVENT" != "pull_request" ] && [ "$changed" -eq 1 ]; then
+            docker buildx build \
+              --platform "$PLATFORM" \
+              --provenance=false \
+              --sbom=false \
+              --build-arg "NGINX_SOURCE=${source_tree}" \
+              --build-arg "ALPINE_DIGEST=${alpine_digest}" \
+              --build-arg "PACKAGE_FINGERPRINT=${packages}" \
+              --metadata-file "${{ runner.temp }}/nginx-out/metadata.json" \
+              --output "type=image,name=${IMAGE},push-by-digest=true,push=true" \
+              deploy/nginx
+            python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["containerimage.digest"])' \
+              "${{ runner.temp }}/nginx-out/metadata.json" \
+              > "${{ runner.temp }}/nginx-out/digest"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/nginx-out
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: publish nginx manifest
+    needs: build
+    if: always() && github.event_name != 'pull_request' && needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: nginx-*
+          path: /tmp/nginx-artifacts
+      - name: Publish or skip
+        env:
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          changed=0
+          found=0
+          while IFS= read -r file; do
+            found=1
+            if [ "$(cat "$file")" != "0" ]; then
+              changed=1
+            fi
+          done < <(find /tmp/nginx-artifacts -name changed)
+          if [ "$found" -eq 0 ]; then
+            echo "build did not report a fingerprint result" >&2
+            exit 1
+          fi
+          if [ "$EVENT" = "schedule" ] && [ "$changed" -eq 0 ]; then
+            echo "Alpine, packages, and deploy/nginx are unchanged. Not moving ${IMAGE}:${NGINX_TAG}."
+            exit 0
+          fi
+          digests=$(scripts/nginx-publish-manifest.sh /tmp/nginx-artifacts "$IMAGE" "$NGINX_TAG")
+          amd=$(printf '%s\n' "$digests" | sed -n '1p')
+          arm=$(printf '%s\n' "$digests" | sed -n '2p')
+          date_tag=$(date -u +%y%m%d)
+          echo "Publishing ${IMAGE}:${NGINX_TAG} from ${amd} and ${arm}"
+          docker buildx imagetools create \
+            -t "${IMAGE}:${NGINX_TAG}" \
+            -t "${IMAGE}:nginx-${date_tag}" \
+            -t "${IMAGE}:nginx-sha-${SHA}" \
+            "${IMAGE}@${amd}" \
+            "${IMAGE}@${arm}"

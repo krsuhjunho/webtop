@@ -111,8 +111,9 @@ services:
       - webtop
 
   nginx:
-    build: ./nginx
-    image: webtop-nginx:local
+    # Daily CI publishes this tag on the existing public webtop package.
+    # NGINX_BUILD=local adds deploy/compose.nginx-build.yml and builds ./nginx.
+    image: ghcr.io/krsuhjunho/webtop:${NGINX_IMAGE_TAG:-nginx}
     container_name: webtop-nginx
     restart: unless-stopped
     mem_limit: ${NGINX_MEM_LIMIT:-256m}

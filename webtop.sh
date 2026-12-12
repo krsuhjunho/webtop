@@ -212,8 +212,8 @@ usage() {
   filebrowser on|off|status|password
                         선택 파일 브라우저. 기본은 끔
   self-update           저장소를 origin/main 으로 fast-forward. upgrade 와 같음
-  update                선택한 태그에 새 버전이 있을 때만 이미지 업데이트
-  check-update          이미지와 저장소가 뒤처졌는지 확인
+  update                데스크톱 또는 nginx 이미지에 새 버전이 있을 때만 업데이트
+  check-update [image]  이미지와 저장소가 뒤처졌는지 확인. image 는 이미지만
   motd                  로그인 알림. 오래됐으면 지금 업데이트할지 묻습니다
   login-check           motd 와 같음. install, uninstall, status, refresh
   auto-update           cron 용. UPDATE_MODE 에 따라 확인 또는 적용
@@ -275,11 +275,12 @@ stack_nginx_running() {
 
 compose() {
   local -a args
-  local http with_fb=0
+  local http with_fb=0 sub
   if [[ "${1:-}" == "--with-filebrowser" ]]; then
     with_fb=1
     shift
   fi
+  sub=${1:-}
   ensure_variant_env || return 1
   ensure_resource_env
   apply_config_source
@@ -289,6 +290,11 @@ compose() {
   http=$(env_get HTTP_PORT)
   if [[ -n "$http" ]]; then
     args+=(-f "$COMPOSE_HTTP")
+  fi
+  # pull must use the GHCR tag. up/build adds the local Dockerfile only when
+  # that tag is not on the host yet, or when NGINX_BUILD=local.
+  if [[ "$sub" != "pull" ]] && nginx_use_local_build; then
+    args+=(-f "$ROOT/deploy/compose.nginx-build.yml")
   fi
   # Explicit -f disables Compose's automatic override. Add it last so a
   # bind-mounted /config replaces the named volume.
@@ -1385,6 +1391,17 @@ version_line() {
   info "webtop $(version_script_rev) · $(version_variant) · $(version_image_field) · $(version_cache_word)"
 }
 
+version_nginx_line() {
+  local id running
+  have docker || return 0
+  running=$(docker inspect -f '{{.State.Running}}' webtop-nginx 2>/dev/null || true)
+  if [[ "$running" != "true" ]]; then
+    return 0
+  fi
+  id=$(docker inspect -f '{{.Image}}' webtop-nginx 2>/dev/null || true)
+  info "nginx: $(version_short_digest "$id")"
+}
+
 version_image_meta() {
   local rev created
   [[ "$(version_image_field)" == "not running" ]] && return 0
@@ -1403,6 +1420,7 @@ cmd_version() {
   fi
   version_line
   version_image_meta
+  version_nginx_line
 }
 
 cmd_status() {
@@ -2961,18 +2979,14 @@ ghcr_digest_header() {
     | tr -d '\r'
 }
 
-remote_release() {
-  local token arch index_json arch_digest manifest tag prefix
-  token=$(ghcr_token) || return 1
-  [[ -n "$token" ]] || return 1
+# Prints index digest, arch manifest digest, and image config digest, one per line.
+# Callers run it in a command substitution, so it does not set globals.
+ghcr_config_for_tag() {
+  local token=$1 tag=$2 arch index_json index_digest arch_digest manifest config
   arch=$(host_arch)
-  [[ -n "$arch" ]] || { err "지원하지 않는 아키텍처입니다: $(uname -m)"; return 1; }
-  tag=$(image_tag_for_update)
-  [[ -n "$tag" ]] || return 1
-  REMOTE_TAG=$tag
-  IMAGE_REF="${IMAGE_NAME}:${tag}"
+  [[ -n "$arch" && -n "$tag" ]] || return 1
   index_json=$(ghcr_manifest "$token" "$tag" "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json") || return 1
-  REMOTE_INDEX=$(ghcr_digest_header "$token" "$tag")
+  index_digest=$(ghcr_digest_header "$token" "$tag")
   arch_digest=$(printf '%s' "$index_json" | awk -v want="$arch" '
     match($0, /sha256:[0-9a-f]+/) { last = substr($0, RSTART, RLENGTH) }
     /"architecture"/ {
@@ -2984,20 +2998,113 @@ remote_release() {
       }
     }
   ')
-  [[ -n "$arch_digest" && -n "$REMOTE_INDEX" ]] || return 1
-  REMOTE_ARCH=$arch_digest
+  [[ -n "$arch_digest" && -n "$index_digest" ]] || return 1
   manifest=$(ghcr_manifest "$token" "$arch_digest" "application/vnd.oci.image.manifest.v1+json") || return 1
-  REMOTE_CONFIG=$(printf '%s' "$manifest" | awk '
+  config=$(printf '%s' "$manifest" | awk '
     /"config"/ { in_config = 1 }
     in_config && match($0, /sha256:[0-9a-f]+/) { print substr($0, RSTART, RLENGTH); exit }
   ')
-  [[ -n "$REMOTE_CONFIG" ]] || return 1
+  [[ -n "$config" ]] || return 1
+  printf '%s\n%s\n%s\n' "$index_digest" "$arch_digest" "$config"
+}
+
+remote_release() {
+  local token arch release tag prefix
+  token=$(ghcr_token) || return 1
+  [[ -n "$token" ]] || return 1
+  arch=$(host_arch)
+  [[ -n "$arch" ]] || { err "지원하지 않는 아키텍처입니다: $(uname -m)"; return 1; }
+  tag=$(image_tag_for_update)
+  [[ -n "$tag" ]] || return 1
+  REMOTE_TAG=$tag
+  IMAGE_REF="${IMAGE_NAME}:${tag}"
+  release=$(ghcr_config_for_tag "$token" "$tag") || return 1
+  REMOTE_INDEX=$(printf '%s\n' "$release" | sed -n '1p')
+  REMOTE_ARCH=$(printf '%s\n' "$release" | sed -n '2p')
+  REMOTE_CONFIG=$(printf '%s\n' "$release" | sed -n '3p')
+  [[ -n "$REMOTE_INDEX" && -n "$REMOTE_ARCH" && -n "$REMOTE_CONFIG" ]] || return 1
   if [[ "${WEBTOP_LOGIN_REFRESH:-}" == "1" ]]; then
     REMOTE_DATE=""
     return 0
   fi
   prefix=$(date_prefix_for_tag "$tag")
   REMOTE_DATE=$(date_tag_for_index "$token" "$REMOTE_INDEX" "$prefix")
+}
+
+nginx_image_tag() {
+  local tag
+  tag=$(env_get NGINX_IMAGE_TAG)
+  printf '%s' "${tag:-nginx}"
+}
+
+nginx_image_ref() {
+  printf '%s:%s' "$IMAGE_NAME" "$(nginx_image_tag)"
+}
+
+nginx_build_local() {
+  local value
+  value=$(env_get NGINX_BUILD)
+  value=${value,,}
+  [[ "$value" == "local" ]]
+}
+
+nginx_use_local_build() {
+  nginx_build_local && return 0
+  have docker || return 1
+  docker image inspect "$(nginx_image_ref)" >/dev/null 2>&1 && return 1
+  return 0
+}
+
+nginx_remote_release() {
+  local token release
+  NGINX_REMOTE_CONFIG=""
+  token=$(ghcr_token) || return 1
+  [[ -n "$token" ]] || return 1
+  release=$(ghcr_config_for_tag "$token" "$(nginx_image_tag)") || return 1
+  NGINX_REMOTE_CONFIG=$(printf '%s\n' "$release" | sed -n '3p')
+  [[ -n "$NGINX_REMOTE_CONFIG" ]]
+}
+
+collect_nginx_image() {
+  local ref
+  NGINX_LOCAL_ID=""
+  NGINX_RUN_ID=""
+  ref=$(nginx_image_ref)
+  if docker image inspect "$ref" >/dev/null 2>&1; then
+    NGINX_LOCAL_ID=$(docker image inspect "$ref" --format '{{.Id}}')
+  fi
+  if docker inspect webtop-nginx >/dev/null 2>&1; then
+    NGINX_RUN_ID=$(docker inspect webtop-nginx --format '{{.Image}}')
+  fi
+}
+
+nginx_images_current() {
+  [[ -n "${NGINX_REMOTE_CONFIG:-}" ]] || return 1
+  local remote_id="sha256:${NGINX_REMOTE_CONFIG#sha256:}" saw=0
+  if [[ -n "${NGINX_LOCAL_ID:-}" ]]; then
+    saw=1
+    [[ "$NGINX_LOCAL_ID" == "$remote_id" ]] || return 1
+  fi
+  if [[ -n "${NGINX_RUN_ID:-}" ]]; then
+    saw=1
+    [[ "$NGINX_RUN_ID" == "$remote_id" ]] || return 1
+  fi
+  [[ "$saw" -eq 1 ]]
+}
+
+report_nginx_versions() {
+  local remote_id="sha256:${NGINX_REMOTE_CONFIG#sha256:}"
+  if [[ -n "${NGINX_RUN_ID:-}" ]]; then
+    info "nginx 실행 중: ${NGINX_RUN_ID}"
+  else
+    info "nginx 실행 중: 없음"
+  fi
+  if [[ -n "${NGINX_LOCAL_ID:-}" ]]; then
+    info "nginx 로컬: ${NGINX_LOCAL_ID}"
+  else
+    info "nginx 로컬: 없음"
+  fi
+  info "nginx 원격 $(nginx_image_tag): ${remote_id}"
 }
 
 date_tag_for_index() {
@@ -3500,10 +3607,18 @@ login_spawn_refresh() {
 }
 
 login_image_status() {
+  local behind=0
   have docker || return 1
   remote_release || return 1
   collect_local_image
-  if images_current; then
+  images_current || behind=1
+  if ! nginx_build_local; then
+    if nginx_remote_release; then
+      collect_nginx_image
+      nginx_images_current || behind=1
+    fi
+  fi
+  if [[ "$behind" -eq 0 ]]; then
     return 0
   fi
   return 10
@@ -3580,7 +3695,7 @@ login_print_pending() {
     login_notice "webtop 저장소 업데이트가 있지만 추적 파일에 로컬 변경이 있습니다."
   fi
   if [[ "$image" == "behind" ]]; then
-    login_notice "webtop 이미지 업데이트가 있습니다 (${tag:-latest})."
+    login_notice "webtop 또는 nginx 이미지 업데이트가 있습니다 (${tag:-latest})."
   fi
 }
 
@@ -3828,7 +3943,7 @@ cmd_login_check() {
 }
 
 cmd_check_update() {
-  local part=${1:-all} repo_rc=0
+  local part=${1:-all} repo_rc=0 behind=0
   if [[ "$part" != "image" ]]; then
     cmd_repo_check || repo_rc=$?
     if ! self_update_enabled; then
@@ -3840,7 +3955,17 @@ cmd_check_update() {
   remote_release || { err "GHCR 에서 $(image_tag_for_update) 를 읽지 못했습니다."; return 1; }
   collect_local_image
   report_versions
-  if images_current; then
+  images_current || behind=1
+  if nginx_build_local; then
+    info "NGINX_BUILD=local 이라 nginx 이미지는 이 서버에서 만듭니다."
+  elif nginx_remote_release; then
+    collect_nginx_image
+    report_nginx_versions
+    nginx_images_current || behind=1
+  else
+    warn "nginx 이미지($(nginx_image_ref))를 확인하지 못했습니다. 데스크톱 이미지만 확인합니다."
+  fi
+  if [[ "$behind" -eq 0 ]]; then
     ok "이미지는 최신입니다."
     if [[ "$repo_rc" -eq 10 || "$repo_rc" -eq 2 ]]; then
       return 10
@@ -4402,7 +4527,7 @@ prune_collect() {
     id=$(docker inspect -f '{{.Image}}' "$cid" 2>/dev/null || true)
     [[ -n "$id" ]] && printf '%s\n' "$id" >>"$used_file"
   done < <(docker ps -aq)
-  for rest in "ghcr.io/krsuhjunho/webtop:$(image_tag_for_update)" webtop-nginx:local webtop-certadmin:local; do
+  for rest in "ghcr.io/krsuhjunho/webtop:$(image_tag_for_update)" "$(nginx_image_ref)" webtop-nginx:local webtop-certadmin:local; do
     id=$(docker image inspect -f '{{.Id}}' "$rest" 2>/dev/null || true)
     [[ -n "$id" ]] && printf '%s\n' "$id" >>"$keep_file"
   done
@@ -4532,7 +4657,7 @@ cmd_update() {
     answer=$(prompt "업데이트할까요? (y/N)" "N")
     [[ "$answer" == "y" || "$answer" == "Y" ]] || { info "취소했습니다."; return 0; }
   fi
-  compose pull
+  compose pull || warn "일부 이미지를 받지 못했습니다. 있는 이미지로 계속합니다."
   compose up -d --build
   maybe_prune_after_update
   show_access_url
@@ -5141,7 +5266,13 @@ main() {
     geo-status) cmd_geo_status ;;
     geo-test) cmd_geo_test ;;
     update|pull) cmd_update ;;
-    check-update) cmd_check_update ;;
+    check-update)
+      if [[ "${OPT_NAME:-}" == "image" ]]; then
+        cmd_check_update image
+      else
+        cmd_check_update
+      fi
+      ;;
     auto-update) cmd_auto_update ;;
     enroll) cmd_enroll ;;
     cron-install) cmd_cron_install ;;
