@@ -299,7 +299,7 @@ mTLS 만으로 열고 싶으면 `FILEBROWSER_NOAUTH=true` 로 둔 뒤 `./webtop.
 
 영상과 소리의 기본 프로그램은 두 변형 모두 VLC 입니다. `/etc/xdg/mimeapps.list` 와 `/usr/share/applications/mimeapps.list` 에 두고, 컨테이너가 시작할 때마다 `/config/.config/mimeapps.list` 의 영상/소리 항목만 `vlc.desktop` 으로 고칩니다. 다른 타입과 사용자가 적어 둔 나머지 연결은 그대로입니다. `kde-mimeapps.list` 가 있으면 같은 항목만 고칩니다.
 
-`https://호스트/api/health` 와 `https://호스트/api/logs` 는 읽기 전용입니다. `OU=logreader` 또는 `OU=admin`, 혹은 `LOGREADER_CNS` / `ADMIN_CNS` 에 있는 CN 만 GET/HEAD 할 수 있습니다. 로그 읽기 인증서는 `/`, `/websockify`, `/admin/`, `/fi/`, `/enroll/` 에서 403 입니다. KR/JP 밖에서는 이 API 만 열리고, 인증서가 없거나 폐기되면 TLS 에서 거절됩니다. `./webtop.sh client 이름 --logreader` 로 발급하고, `./webtop.sh revoke 이름` 으로 폐기합니다. `--admin` 과 같이 쓸 수 없습니다.
+`https://호스트/api/health` 와 `https://호스트/api/logs` 는 읽기 전용입니다. `OU=logreader` 또는 `OU=admin`, 혹은 `LOGREADER_CNS` / `ADMIN_CNS` 에 있는 CN 만 GET/HEAD 할 수 있습니다. 로그 읽기 인증서는 `/`, `/websockify`, `/admin/`, `/fi/`, `/enroll/` 에서 403 입니다. KR/JP 밖에서는 이 API 만 열리고, 인증서가 없거나 폐기되면 TLS 에서 거절됩니다. `./webtop.sh client 이름 --logreader` 로 발급하고, `./webtop.sh revoke 이름` 으로 폐기합니다. `--admin` 과 같이 쓸 수 없습니다. `/admin/certs` 의 발급과 등록 링크에서도 역할을 고릅니다. 등록 링크와 `/admin/dl/` 한 번 받기는 나라 제한 밖에서도 열립니다. 토큰은 한 번만 쓰고, 짧은 시간만 살며, 등록은 CSRF 와 횟수 제한을 그대로 둡니다. 관리 화면은 관리자 인증서가 있어야 합니다.
 
 ```bash
 curl --cert-type P12 --cert debug.p12:'비밀번호' --cacert deploy/certs/ca/ca.crt \

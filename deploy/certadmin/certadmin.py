@@ -174,21 +174,34 @@ def ca_ready():
     )
 
 
-def issue_cert(name, days, password, admin):
+def normalize_role(role):
+    if role is True or role == "admin":
+        return "admin"
+    if role is False or role in ("", "user", None):
+        return "user"
+    if role == "logreader":
+        return "logreader"
+    raise ValueError("bad role")
+
+
+def issue_cert(name, days, password, role="user"):
     if not NAME_RE.match(name):
         raise ValueError("bad name")
     if not 1 <= days <= 825:
         raise ValueError("bad days")
     if len(password) < 8:
         raise ValueError("bad password")
+    role = normalize_role(role)
     crt = os.path.join(CERT_DIR, "clients", f"{name}.crt")
     key = os.path.join(CERT_DIR, "clients", f"{name}.key")
     csr = os.path.join(CERT_DIR, "clients", f"{name}.csr")
     if os.path.exists(crt):
         raise ValueError("exists")
     subject = f"/CN={name}/O=Webtop"
-    if admin:
+    if role == "admin":
         subject = f"/CN={name}/OU=admin/O=Webtop"
+    elif role == "logreader":
+        subject = f"/CN={name}/OU=logreader/O=Webtop"
     ext = os.path.join(CERT_DIR, f".{name}.ext")
     signed = False
     with open(ext, "w", encoding="utf-8") as handle:
@@ -298,6 +311,13 @@ def read_index():
                     "subject": subject,
                     "cn": cn,
                     "admin": "OU=admin" in subject,
+                    "role": (
+                        "logreader"
+                        if "OU=logreader" in subject
+                        else "admin"
+                        if "OU=admin" in subject
+                        else "user"
+                    ),
                 }
             )
     return rows
@@ -389,7 +409,8 @@ def token_hash(token):
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def create_token(name, ttl):
+def create_token(name, ttl, role="user"):
+    role = normalize_role(role)
     raw = secrets.token_urlsafe(32)
     digest = token_hash(raw)
     data = load_tokens()
@@ -398,6 +419,7 @@ def create_token(name, ttl):
         "expires": now() + ttl,
         "used": False,
         "name": name,
+        "role": role,
     }
     save_tokens(data)
     return raw
@@ -814,28 +836,37 @@ class Handler(BaseHTTPRequestHandler):
                     esc(row["serial"]),
                     esc(row["expiry"]),
                     esc(label),
-                    "예" if row["admin"] else "",
+                    {"admin": "관리자", "logreader": "로그 읽기"}.get(row.get("role"), "일반"),
                 )
             )
+        role_select = (
+            "<select name='role'>"
+            "<option value='user'>일반</option>"
+            "<option value='admin'>관리자</option>"
+            "<option value='logreader'>로그 읽기</option>"
+            "</select>"
+        )
         body = (
             ca_block("/admin/ca")
             + install_block(self.headers.get("User-Agent", ""))
-            + "<table border='1'><tr><th>CN</th><th>시리얼</th><th>만료</th><th>상태</th><th>관리자</th></tr>"
+            + "<table border='1'><tr><th>CN</th><th>시리얼</th><th>만료</th><th>상태</th><th>역할</th></tr>"
             + "".join(rows)
             + "</table>"
             + "<h2>발급</h2><form method='post' action='/admin/issue'>"
             + f"<input type='hidden' name='csrf' value='{esc(token)}'>"
             + "이름 <input name='name'> 일수 <input name='days' value='30'> "
-            + "비밀번호(비우면 생성) <input name='password' type='password'>"
+            + "비밀번호(비우면 생성) <input name='password' type='password'> "
+            + f"역할 {role_select}"
             + "<button>발급</button></form>"
             + "<h2>폐기</h2><form method='post' action='/admin/revoke'>"
             + f"<input type='hidden' name='csrf' value='{esc(token)}'>"
             + "이름 <input name='name'><button>폐기</button></form>"
             + "<h2>등록 링크</h2><form method='post' action='/admin/enroll'>"
             + f"<input type='hidden' name='csrf' value='{esc(token)}'>"
-            + "이름(선택) <input name='name'> 분 <input name='minutes' value='{}'>".format(
+            + "이름(선택) <input name='name'> 분 <input name='minutes' value='{}'> ".format(
                 default_ttl_seconds() // 60
             )
+            + f"역할 {role_select}"
             + "<button>링크 만들기</button></form>"
         )
         self.reply(
@@ -907,11 +938,14 @@ class Handler(BaseHTTPRequestHandler):
         if typed and len(typed) < 8:
             self.reply(400, page("실패", "<p>비밀번호는 8자 이상이어야 합니다.</p>"))
             return
-        admin = form.get("admin", "") == "1"
+        role = form.get("role", "") or ("admin" if form.get("admin", "") == "1" else "user")
+        if role not in ("user", "admin", "logreader"):
+            self.reply(400, page("실패", "<p>역할이 올바르지 않습니다.</p>"))
+            return
         try:
             with FileLock():
                 ensure_layout()
-                p12, serial = issue_cert(name, days, password, admin)
+                p12, serial = issue_cert(name, days, password, role)
         except Exception:
             audit("issue", name, "", "error", self.client_ip(), self.country(), self.admin_cn())
             self.reply(400, page("실패", "<p>발급하지 못했습니다. 이름과 일수를 확인하세요.</p>"))
@@ -961,8 +995,12 @@ class Handler(BaseHTTPRequestHandler):
                 ttl = clamp_ttl_seconds(int(raw_minutes) * 60)
             except ValueError:
                 ttl = default_ttl_seconds()
+        role = form.get("role", "") or "user"
+        if role not in ("user", "admin", "logreader"):
+            self.reply(400, page("실패", "<p>역할이 올바르지 않습니다.</p>"))
+            return
         with FileLock():
-            raw = create_token(name, ttl)
+            raw = create_token(name, ttl, role)
         url = f"{public_base()}/enroll/{raw}"
         audit("enroll_create", name, "", "ok", self.client_ip(), self.country(), self.admin_cn())
         self.reply(200, page("등록 링크", f"<p>한 번만 유효합니다.</p><p><code>{esc(url)}</code></p>"))
@@ -1053,7 +1091,7 @@ class Handler(BaseHTTPRequestHandler):
             password = secrets.token_urlsafe(12)
             try:
                 ensure_layout()
-                p12, serial = issue_cert(name, 30, password, False)
+                p12, serial = issue_cert(name, 30, password, rec.get("role") or "user")
             except Exception:
                 audit("enroll_use", name, "", "error", ip, self.country(), "-")
                 self.reply(400, page("실패", "<p>인증서를 만들지 못했습니다.</p>"))

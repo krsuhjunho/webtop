@@ -175,4 +175,134 @@ httpd.shutdown()
 print("api ok")
 PY
 
+python3 - "$ROOT" "$repo/deploy/certs" <<'PY'
+import http.client
+import os
+import subprocess
+import sys
+import threading
+from urllib.parse import urlencode
+
+root, cert_dir = sys.argv[1], sys.argv[2]
+os.environ["CERTADMIN_PROXY_SECRET"] = "0123456789abcdef0123456789abcdef"
+os.environ["CERT_DIR"] = cert_dir
+os.environ["LOG_PATH"] = os.path.join(cert_dir, "certadmin.log")
+os.environ["ADMIN_DATA"] = os.path.join(cert_dir, "admin-data")
+os.environ["ADMIN_LOG_DIR"] = os.path.join(cert_dir, "logs")
+sys.path.insert(0, os.path.join(root, "deploy", "certadmin"))
+import certadmin
+
+secret = os.environ["CERTADMIN_PROXY_SECRET"]
+password = "0123456789abcdef"
+httpd = certadmin.ThreadingHTTPServer(("127.0.0.1", 0), certadmin.Handler)
+port = httpd.server_address[1]
+threading.Thread(target=httpd.serve_forever, daemon=True).start()
+admin = {
+    "X-Certadmin-Auth": secret,
+    "X-Client-Verify": "SUCCESS",
+    "X-Client-DN": "CN=owner,OU=admin,O=Webtop",
+    "X-Client-CN": "owner",
+}
+
+def call(method, path, headers, form=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    body = None
+    hdrs = dict(headers)
+    if form is not None:
+        body = urlencode(form)
+        hdrs["Content-Type"] = "application/x-www-form-urlencoded"
+    conn.request(method, path, body=body, headers=hdrs)
+    resp = conn.getresponse()
+    payload = resp.read()
+    return resp.status, dict(resp.getheaders()), payload
+
+status, headers, body = call("GET", "/admin/certs", admin)
+assert status == 200, body
+text = body.decode()
+assert "value='logreader'" in text
+assert "로그 읽기" in text
+cookie = headers.get("Set-Cookie", "")
+csrf = cookie.split("csrf_admin=", 1)[1].split(";", 1)[0]
+issued_headers = dict(admin)
+issued_headers["Cookie"] = "csrf_admin=" + csrf
+
+status, _headers, body = call(
+    "POST",
+    "/admin/issue",
+    issued_headers,
+    {"name": "fromui", "days": "30", "password": password, "role": "other", "csrf": csrf},
+)
+assert status == 400, body
+
+status, headers, body = call(
+    "POST",
+    "/admin/issue",
+    issued_headers,
+    {"name": "fromui", "days": "30", "password": password, "role": "logreader", "csrf": csrf},
+)
+assert status == 200, body
+text = body.decode()
+assert "/admin/dl/" in text
+link = text.split("/admin/dl/", 1)[1].split("'", 1)[0]
+subject = subprocess.check_output(
+    ["openssl", "x509", "-in", os.path.join(cert_dir, "clients", "fromui.crt"), "-noout", "-subject"],
+    text=True,
+)
+assert "logreader" in subject, subject
+status, _headers, p12 = call("GET", "/admin/dl/" + link, admin)
+assert status == 200 and p12.startswith(b"\x30"), (status, p12[:20])
+status, _headers, _body = call("GET", "/admin/dl/" + link, admin)
+assert status == 410
+
+logreader = dict(admin)
+logreader["X-Client-DN"] = "CN=reader,OU=logreader,O=Webtop"
+logreader["X-Client-CN"] = "reader"
+status, _headers, _body = call("GET", "/admin/dl/" + link, logreader)
+assert status == 403
+
+status, headers, body = call(
+    "POST",
+    "/admin/enroll",
+    issued_headers,
+    {"name": "fromlink", "minutes": "10", "role": "logreader", "csrf": csrf},
+)
+assert status == 200, body
+url = body.decode().split("/enroll/", 1)[1].split("<", 1)[0]
+token = url.strip()
+status, headers, _body = call("GET", "/enroll/" + token, {"X-Certadmin-Auth": secret})
+assert status == 302, status
+enroll_cookie = headers.get("Set-Cookie", "").split(";", 1)[0]
+status, headers, page = call(
+    "GET",
+    "/enroll/",
+    {"X-Certadmin-Auth": secret, "Cookie": enroll_cookie},
+)
+assert status == 200, page
+page_text = page.decode()
+enroll_csrf = page_text.split("name='csrf' value='", 1)[1].split("'", 1)[0]
+enroll_set = headers.get("Set-Cookie", "").split(";", 1)[0]
+status, _headers, done = call(
+    "POST",
+    "/enroll/",
+    {"X-Certadmin-Auth": secret, "Cookie": enroll_cookie + "; " + enroll_set},
+    {"csrf": enroll_csrf, "name": "fromlink"},
+)
+assert status == 200, done
+assert "/enroll/dl/" in done.decode()
+subject = subprocess.check_output(
+    ["openssl", "x509", "-in", os.path.join(cert_dir, "clients", "fromlink.crt"), "-noout", "-subject"],
+    text=True,
+)
+assert "logreader" in subject, subject
+status, _headers, again = call(
+    "POST",
+    "/enroll/",
+    {"X-Certadmin-Auth": secret, "Cookie": enroll_cookie + "; " + enroll_set},
+    {"csrf": enroll_csrf, "name": "fromlink"},
+)
+assert status == 410, again
+httpd.shutdown()
+print("web issue ok")
+PY
+
 printf 'ok\n'

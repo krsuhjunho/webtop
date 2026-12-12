@@ -91,9 +91,18 @@ code() {
 [[ "$(code 203.0.113.2 listed /api/health)" == "502" ]] || fail "LOGREADER_CNS was not allowed"
 [[ "$(code 203.0.113.2 listed /)" == "403" ]] || fail "LOGREADER_CNS reached /"
 missing=$(code 203.0.113.2 '' /api/health)
-[[ "$missing" == "400" || "$missing" == "000" ]] || fail "missing cert was not rejected ($missing)"
+[[ "$missing" == "400" || "$missing" == "403" || "$missing" == "000" ]] || fail "missing cert was not rejected ($missing)"
 revoked=$(code 203.0.113.2 dead /api/health)
-[[ "$revoked" == "400" || "$revoked" == "000" ]] || fail "revoked cert was not rejected ($revoked)"
+[[ "$revoked" == "400" || "$revoked" == "403" || "$revoked" == "000" ]] || fail "revoked cert was not rejected ($revoked)"
+[[ "$revoked" != "502" && "$missing" != "502" ]] || fail "unauthenticated API was proxied"
+# 502 means nginx proxied to certadmin. 403 means nginx refused before that.
+enroll=$(code 203.0.113.2 '' /enroll/)
+[[ "$enroll" == "502" ]] || fail "foreign enroll download was geo-blocked ($enroll)"
+[[ "$(code 203.0.113.2 '' /)" == "403" ]] || fail "foreign desktop opened without a cert"
+[[ "$(code 203.0.113.2 reader /enroll/)" == "403" ]] || fail "logreader opened enroll"
+[[ "$(code 203.0.113.2 owner /admin/dl/missing)" == "502" ]] || fail "admin download was geo-blocked"
+[[ "$(code 203.0.113.2 reader /admin/dl/missing)" == "403" ]] || fail "logreader used the admin download"
+[[ "$(code 203.0.113.2 user /admin/dl/missing)" == "403" ]] || fail "normal cert used the admin download"
 [[ "$(code 203.0.113.2 reader /api/health POST)" == "403" ]] || fail "POST was allowed"
 [[ "$(code 192.0.2.2 user /)" == "502" ]] || fail "KR client did not reach the desktop upstream"
 [[ "$(code 192.0.2.2 reader /)" == "403" ]] || fail "KR logreader reached /"
