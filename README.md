@@ -402,7 +402,7 @@ Nginx 접근 로그는 `deploy/logs` 에 쌓입니다.
 
 `webtop`, `webtop-nginx`, `webtop-certadmin` 은 healthcheck 를 가집니다. 데스크톱은 컨테이너 안 3000번, nginx 는 `127.0.0.1:8090/healthz`, certadmin 은 `127.0.0.1:8080/healthz` 입니다. 이 검사는 접속 로그에 남기지 않습니다. compose 의 재시작 정책은 unhealthy 를 다시 시작하지 않으므로 `health-watch` 가 합니다. 한 시간에 `HEALTH_MAX_RESTARTS`(기본 3)번을 넘으면 멈추고 `deploy/logs/health.log` 에 시각(JST), 컨테이너, 이유, 마지막 검사 출력을 남깁니다. `./webtop.sh logs health` 와 시간 범위로 볼 수 있습니다. `./webtop.sh health` 는 헬스, 재시작 횟수, 마지막 시작, CPU, 메모리, OOM, 디스크 여유를 보여 줍니다. 여유 15% 미만이면 여기와 로그인 알림에 경고가 나옵니다. 같은 확인이 `deploy/logs/admin/status.json` 과 컨테이너 로그 묶음을 만들고, 관리자 인증서로 `https://호스트/admin/` 에서 봅니다. 웹 컨테이너에는 도커 소켓을 넣지 않습니다. 상태 디렉터리는 읽기 전용이고, 요청만 `deploy/logs/admin/requests/` 에 씁니다. `/admin/actions` 에서 컨테이너 재시작, 스택 재생성, 이미지 정리 미리보기와 실행을 확인 뒤에 요청합니다. 허용된 동작과 대상만 호스트가 실행합니다. root 에서 `./webtop.sh admin-trigger-install` 을 다시 실행하면 systemd 경로 유닛이 `update.request` 와 나머지 요청 파일을 봅니다. `/admin/update` 의 `지금 확인` 은 확인 칸 없이 `check.request` 만 남깁니다. 호스트가 `git fetch` 로 저장소와 이미지 캐시를 갱신하고, 끌어오거나 재시작하지 않습니다. 마지막 확인이 60초 안이면 캐시를 그대로 둡니다. 페이지는 캐시가 `ADMIN_CHECK_MAX_AGE`(기본 600초)보다 오래되면 확인을 다시 요청하고, 최대 약 90초 동안 결과만 바꿔 보여 줍니다. cron 이면 최대 1분이 걸릴 수 있습니다. 업데이트 버튼은 확인 뒤에 `update.request` 를 남기고 `webtop self-update --yes` 를 실행합니다. systemd 가 없으면 1분 cron 이 같은 일을 합니다. `cron-install` 도 이 등록을 넣습니다. 진행은 `deploy/logs/admin/update-status.json` 과 `update-run.log` 에 남고, 화면이 잠깐 끊겨도 다시 붙습니다. 화면은 상태, 로그, 인증서, 업데이트이고 버튼을 눌러 재시작하거나 업데이트하지 않습니다. 접속 로그의 IP 는 마지막 자리를 가립니다.
 
-`WEBTOP_MEM_LIMIT` 가 비어 있으면 스택을 시작할 때 호스트 메모리의 약 75% 를 webtop 에 겁니다. `0` 은 제한이 없습니다. nginx 와 certadmin 은 기본 256m 입니다. 브라우저용 shm 은 2gb 입니다. `IMAGE_PRUNE=on`(기본)이면 self-update 나 이미지 업데이트 뒤에 `ghcr.io/krsuhjunho/webtop` 과 로컬 nginx, certadmin 이미지 가운데 어떤 컨테이너도 쓰지 않는 것만 지웁니다. 다른 프로젝트 이미지와 `docker system prune` 은 쓰지 않습니다. `UPDATE_PRUNE=0` 은 이 정리를 끄지 않습니다. 끄려면 `IMAGE_PRUNE=off` 입니다. `./webtop.sh prune` 은 지울 목록을 먼저 보여주고, 터미널에서는 y/N 으로 확인합니다.
+`WEBTOP_MEM_LIMIT` 가 비어 있으면 스택을 시작할 때 호스트 메모리의 약 75% 를 webtop 에 겁니다. `0` 은 제한이 없습니다. nginx 와 certadmin 은 기본 256m 입니다. 브라우저용 shm 은 2gb 입니다. `IMAGE_PRUNE=on`(기본)이면 self-update 나 이미지 업데이트 뒤에 `ghcr.io/krsuhjunho/webtop` 과 로컬 nginx, certadmin 이미지 가운데 어떤 컨테이너도 쓰지 않는 것만 지웁니다. 쓰는 중인 이미지와 `ghcr.io/krsuhjunho/webtop:nginx` 는 남깁니다. 다른 프로젝트 이미지와 `docker system prune` 은 쓰지 않습니다. `UPDATE_PRUNE=0` 은 이 정리를 끄지 않습니다. 끄려면 `IMAGE_PRUNE=off` 입니다. `./webtop.sh prune` 은 지울 목록을 먼저 보여주고, 터미널에서는 y/N 으로 확인합니다.
 
 ## 업데이트
 
@@ -412,6 +412,8 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d
 ```
 
 `/config` 볼륨은 유지됩니다. 이미지 쪽 fcitx/zsh 기본 파일은 홈에 같은 파일이 없을 때만 복사하므로, 이미 만든 설정은 덮어쓰지 않습니다. 주간 빌드의 날짜 태그는 UTC `yymmdd` 입니다.
+
+Nginx 는 `ghcr.io/krsuhjunho/webtop:nginx` 입니다. 같은 패키지의 태그라 공개 여부가 데스크톱 이미지와 같습니다. 매일 CI 가 Alpine 3.22 와 설치된 패키지, `deploy/nginx` 내용을 이미 올린 이미지와 비교하고, 바뀐 날이거나 main 에 nginx 파일을 넣었을 때만 태그를 옮깁니다. 바뀌지 않으면 서버가 같은 다이제스트로 nginx 를 다시 시작하지 않습니다. `./webtop.sh update` 와 `/admin/update` 는 데스크톱 이미지와 이 nginx 태그를 함께 보고, 둘 중 하나라도 새 다이제스트면 업데이트가 있다고 합니다. 태그가 아직 없으면 데스크톱만 확인하고, 받아 둔 이미지가 없으면 `deploy/nginx` 를 그 자리에서 만듭니다. 서버에서 직접 만들려면 `NGINX_BUILD=local` 입니다. 베이스는 Alpine 3.22 입니다. 보안 수정은 2027-05-01 까지 받고, `nginx-mod-http-geoip2` 와 `nginx-mod-stream-geoip2` 가 main 에 있습니다.
 
 Kasm 변형은 `Dockerfile.kasm` 입니다. 베이스는 `ghcr.io/linuxserver/baseimage-kasmvnc:ubuntunoble` 로 고정하고, 빌드 안에서 `apt upgrade` 합니다.
 

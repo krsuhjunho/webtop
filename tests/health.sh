@@ -201,6 +201,7 @@ bash "$ROOT/webtop.sh" health-watch >/dev/null
 [[ "$(grep -c 'reason=oom ' "$tmp/logs/health.log")" -eq 1 ]] || fail "OOM was logged twice for the same start"
 
 tag=latest
+nginx_tag=nginx
 if [[ -f "$ROOT/deploy/.env" ]]; then
   raw=$(grep -E '^IMAGE_TAG=' "$ROOT/deploy/.env" | tail -n 1 || true)
   raw=${raw#IMAGE_TAG=}
@@ -213,17 +214,21 @@ if [[ -f "$ROOT/deploy/.env" ]]; then
       kasm|kasmvnc|xfce) tag=kasm ;;
     esac
   fi
+  raw=$(grep -E '^NGINX_IMAGE_TAG=' "$ROOT/deploy/.env" | tail -n 1 || true)
+  raw=${raw#NGINX_IMAGE_TAG=}
+  [[ -n "$raw" ]] && nginx_tag=$raw
 fi
 cat >"$tmp/state/images" <<EOF
 sha256:old ghcr.io/krsuhjunho/webtop old
 sha256:keep ghcr.io/krsuhjunho/webtop ${tag}
+sha256:nginxpub ghcr.io/krsuhjunho/webtop ${nginx_tag}
 sha256:nginxold webtop-nginx old
 sha256:nginxkeep webtop-nginx local
 sha256:other library/nginx latest
 sha256:dangle <none> <none>
 sha256:foreign <none> <none>
 EOF
-printf 'ghcr.io/krsuhjunho/webtop:%s sha256:keep\nwebtop-nginx:local sha256:nginxkeep\n' "$tag" >"$tmp/state/refs"
+printf 'ghcr.io/krsuhjunho/webtop:%s sha256:keep\nghcr.io/krsuhjunho/webtop:%s sha256:nginxpub\nwebtop-nginx:local sha256:nginxkeep\n' "$tag" "$nginx_tag" >"$tmp/state/refs"
 printf 'sha256:dangle webtop|nginx\nsha256:foreign other|app\n' >"$tmp/state/labels"
 printf 'c1\n' >"$tmp/state/ps"
 printf 'sha256:keep\n' >"$tmp/state/c1.image"
@@ -233,6 +238,7 @@ printf '%s\n' "$preview" | grep -q 'sha256:old' || fail "preview missed an old w
 printf '%s\n' "$preview" | grep -q 'sha256:nginxold' || fail "preview missed an old nginx image: $preview"
 printf '%s\n' "$preview" | grep -q 'sha256:dangle' || fail "preview missed a dangling project image: $preview"
 printf '%s\n' "$preview" | grep -q 'sha256:keep' && fail "preview listed the image in use"
+printf '%s\n' "$preview" | grep -q 'sha256:nginxpub' && fail "preview listed the published nginx tag"
 printf '%s\n' "$preview" | grep -q 'sha256:other' && fail "preview listed another project"
 printf '%s\n' "$preview" | grep -q 'sha256:foreign' && fail "preview listed a foreign dangling image"
 printf '%s\n' "$preview" | grep -q '미리보기입니다' || fail "noninteractive prune did not stay a preview"
@@ -242,6 +248,7 @@ grep -qx 'sha256:old' "$tmp/state/removed" || fail "prune kept the old webtop im
 grep -qx 'sha256:nginxold' "$tmp/state/removed" || fail "prune kept the old nginx image"
 grep -qx 'sha256:dangle' "$tmp/state/removed" || fail "prune kept the dangling project image"
 grep -q 'sha256:keep' "$tmp/state/removed" && fail "prune deleted the current image"
+grep -q 'sha256:nginxpub' "$tmp/state/removed" && fail "prune deleted the published nginx tag"
 grep -q 'sha256:other' "$tmp/state/removed" && fail "prune deleted another project"
 
 old_stamp=$(date -d '3 hours ago' '+%Y-%m-%dT%H:%M:%S%z')
