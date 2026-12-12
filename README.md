@@ -413,7 +413,7 @@ docker compose --env-file deploy/.env -f deploy/docker-compose.yml up -d
 
 `/config` 볼륨은 유지됩니다. 이미지 쪽 fcitx/zsh 기본 파일은 홈에 같은 파일이 없을 때만 복사하므로, 이미 만든 설정은 덮어쓰지 않습니다. 주간 빌드의 날짜 태그는 UTC `yymmdd` 입니다.
 
-Nginx 는 `ghcr.io/krsuhjunho/webtop:nginx` 입니다. 같은 패키지의 태그라 공개 여부가 데스크톱 이미지와 같습니다. 매일 CI 가 Alpine 3.22 와 설치된 패키지, `deploy/nginx` 내용을 이미 올린 이미지와 비교하고, 바뀐 날이거나 main 에 nginx 파일을 넣었을 때만 태그를 옮깁니다. 바뀌지 않으면 서버가 같은 다이제스트로 nginx 를 다시 시작하지 않습니다. `./webtop.sh update` 와 `/admin/update` 는 데스크톱 이미지와 이 nginx 태그를 함께 보고, 둘 중 하나라도 새 다이제스트면 업데이트가 있다고 합니다. 태그가 아직 없으면 데스크톱만 확인하고, 받아 둔 이미지가 없으면 `deploy/nginx` 를 그 자리에서 만듭니다. 서버에서 직접 만들려면 `NGINX_BUILD=local` 입니다. 베이스는 Alpine 3.22 입니다. 보안 수정은 2027-05-01 까지 받고, `nginx-mod-http-geoip2` 와 `nginx-mod-stream-geoip2` 가 main 에 있습니다.
+Nginx 는 `ghcr.io/krsuhjunho/webtop:nginx` 입니다. 같은 패키지의 태그라 공개 여부가 데스크톱 이미지와 같습니다. 매일 CI 가 `alpine:latest` 다이제스트와 설치된 패키지, `deploy/nginx` 내용을 이미 올린 이미지와 비교하고, 바뀐 날이거나 main 에 nginx 파일을 넣었을 때만 태그를 옮깁니다. 바뀌지 않으면 서버가 같은 다이제스트로 nginx 를 다시 시작하지 않습니다. `./webtop.sh update` 와 `/admin/update` 는 데스크톱 이미지와 이 nginx 태그를 함께 보고, 둘 중 하나라도 새 다이제스트면 업데이트가 있다고 합니다. 태그가 아직 없으면 데스크톱만 확인하고, 받아 둔 이미지가 없으면 `deploy/nginx` 를 그 자리에서 만듭니다. 서버에서 직접 만들려면 `NGINX_BUILD=local` 입니다. 베이스는 `alpine:latest` 라서 Alpine 3.22 의 2027-05-01 지원 종료 이후에도 새 안정 릴리스와 보안 패치를 따라갑니다. `nginx-mod-http-geoip2` 와 `nginx-mod-stream-geoip2` 는 Alpine main 에 있습니다.
 
 Kasm 변형은 `Dockerfile.kasm` 입니다. 베이스는 `ghcr.io/linuxserver/baseimage-kasmvnc:ubuntunoble` 로 고정하고, 빌드 안에서 `apt upgrade` 합니다.
 
