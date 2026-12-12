@@ -1026,6 +1026,141 @@ def write_version_check(directory, checked_at, checked_text, result, error, rev,
     os.replace(tmp, dest)
 
 
+class ApiError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+# Fixed names only. Request paths are never joined onto these.
+API_SOURCES = {
+    "webtop": ("admin", os.path.join("containers", "webtop.log")),
+    "nginx": ("admin", os.path.join("containers", "webtop-nginx.log")),
+    "access": ("logs", "access.log"),
+    "error": ("logs", "error.log"),
+    "health": ("logs", "health.log"),
+    "update": ("logs", "update.log"),
+    "certadmin": ("logs", "certadmin.log"),
+    "oom": ("admin", "oom.log"),
+}
+
+
+def api_source_path(source):
+    spec = API_SOURCES.get(source)
+    if spec is None:
+        return None
+    base = os.path.realpath(ADMIN_DATA if spec[0] == "admin" else LOG_DIR)
+    path = os.path.realpath(os.path.join(base, spec[1]))
+    if path != base and not path.startswith(base + os.sep):
+        return None
+    return path
+
+
+def parse_lines(raw):
+    if raw is None or raw == "":
+        return 200
+    if not re.fullmatch(r"[0-9]+", str(raw)):
+        raise ApiError(400, "bad lines")
+    count = int(raw)
+    if count < 1:
+        raise ApiError(400, "bad lines")
+    return min(count, 2000)
+
+
+def parse_since(raw):
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    match = re.fullmatch(r"(\d{1,6})([hm])", raw)
+    if match:
+        amount = int(match.group(1))
+        seconds = amount * 3600 if match.group(2) == "h" else amount * 60
+        return time.time() - seconds
+    token = raw.replace("Z", "+00:00")
+    if re.fullmatch(r".*[+-]\d{4}$", token):
+        token = token[:-2] + ":" + token[-2:]
+    try:
+        return datetime.fromisoformat(token).timestamp()
+    except ValueError as exc:
+        raise ApiError(400, "bad since") from exc
+
+
+def line_epoch(line):
+    token = line.split(" ", 1)[0].strip()
+    if not token:
+        return None
+    token = token.replace("Z", "+00:00")
+    if re.fullmatch(r".*[+-]\d{4}$", token):
+        token = token[:-2] + ":" + token[-2:]
+    try:
+        return datetime.fromisoformat(token).timestamp()
+    except ValueError:
+        return None
+
+
+def read_tail(path):
+    if not path:
+        return []
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - 2_000_000))
+            data = handle.read()
+    except OSError:
+        return []
+    text = data.decode("utf-8", "replace")
+    if size > 2_000_000 and "\n" in text:
+        text = text.split("\n", 1)[1]
+    return text.splitlines()
+
+
+def redact_api_line(line):
+    text = redact_line(line)
+    secret = os.environ.get("CERTADMIN_PROXY_SECRET", "")
+    if secret:
+        text = text.replace(secret, "***")
+    return text
+
+
+def api_health():
+    status = None
+    path = os.path.join(ADMIN_DATA, "status.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            status = json.loads(handle.read(1_000_000))
+    except (OSError, json.JSONDecodeError):
+        status = None
+    return {"status": status, "sources": list(API_SOURCES)}
+
+
+def api_logs(query):
+    source = qget(query, "source", "access")
+    if source not in API_SOURCES or api_source_path(source) is None:
+        raise ApiError(400, "bad source")
+    fmt = qget(query, "format", "json") or "json"
+    if fmt not in ("json", "text"):
+        raise ApiError(400, "bad format")
+    limit = parse_lines(qget(query, "lines", ""))
+    cutoff = parse_since(qget(query, "since", ""))
+    rows = []
+    for line in read_tail(api_source_path(source)):
+        if cutoff is not None:
+            stamp = line_epoch(line)
+            if stamp is not None and stamp < cutoff:
+                continue
+        rows.append(redact_api_line(line))
+    rows = rows[-limit:]
+    if fmt == "text":
+        body = "\n".join(rows)
+        if rows:
+            body += "\n"
+        return body, "text/plain; charset=utf-8"
+    payload = {"source": source, "lines": rows}
+    return json.dumps(payload, ensure_ascii=False) + "\n", "application/json; charset=utf-8"
+
+
 def main(argv):
     if len(argv) >= 2 and argv[1] == "--redact":
         for line in sys.stdin:

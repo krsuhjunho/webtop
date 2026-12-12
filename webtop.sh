@@ -68,6 +68,7 @@ OPT_STASH=0
 OPT_CHECK=0
 OPT_HTTP_SET=0
 OPT_ADMIN=0
+OPT_LOGREADER=0
 FORCE_ADMIN=0
 OPT_MINUTES=""
 OPT_CN=""
@@ -179,7 +180,9 @@ usage() {
   ca [--name-constraint 이름]
                         CA 생성. 제약은 새 CA 에만 들어가며 반복할 수 있습니다
   server                서버 인증서 발급
-  client <이름> [--admin] [--keep] 클라이언트 인증서 발급. --admin 이면 OU=admin
+  client <이름> [--admin|--logreader] [--keep]
+                        클라이언트 인증서 발급. --admin 은 OU=admin.
+                        --logreader 는 OU=logreader 이고 /api/health, /api/logs 만 읽습니다.
                         비밀번호는 대화형으로 묻습니다. 비우면 임의로 만들어 한 번만 보여 줍니다.
                         --keep 만 서버에 .p12 를 남깁니다
   enroll                일회용 등록 링크 출력 (--name, --minutes)
@@ -231,7 +234,7 @@ usage() {
   --https-port N        외부 HTTPS 포트 (기본 443)
   --http-port N|none    HTTP 리다이렉트 포트. none 이면 끔
   --cn 도메인  --extra name,ip
-  --name 장치  --admin  --minutes N  --keep
+  --name 장치  --admin  --logreader  --minutes N  --keep
                         PKCS#12 비밀번호는 프롬프트로 입력합니다.
                         --p12-pass 는 셸 기록에 남으므로 쓰지 마세요.
   --name-constraint 도메인|IP
@@ -1066,8 +1069,15 @@ cmd_client() {
   fi
   local log rc shown_pass p12_out p12_dir
   local -a extra_args=()
+  if [[ "$OPT_LOGREADER" -eq 1 && ( "$OPT_ADMIN" -eq 1 || "$FORCE_ADMIN" -eq 1 ) ]]; then
+    err "--admin 과 --logreader 는 함께 쓸 수 없습니다."
+    return 1
+  fi
   if [[ "$OPT_ADMIN" -eq 1 || "$FORCE_ADMIN" -eq 1 ]]; then
     extra_args+=(--admin)
+  fi
+  if [[ "$OPT_LOGREADER" -eq 1 ]]; then
+    extra_args+=(--logreader)
   fi
   p12_out=""
   if [[ "$OPT_KEEP" -eq 1 ]]; then
@@ -4116,6 +4126,22 @@ admin_collect() {
   python3 "$ROOT/deploy/certadmin/dashboard.py" --build-status "$dir" "$meta" "$rows" \
     || warn "관리 화면 스냅샷을 쓰지 못했습니다."
   rm -f "$meta" "$rows"
+  admin_export_oom || true
+}
+
+admin_export_oom() {
+  local dest tmp size
+  dest="${WEBTOP_ADMIN_DIR:-$ROOT/deploy/logs/admin}/oom.log"
+  mkdir -p "$(dirname "$dest")"
+  tmp=$(mktemp "${dest}.XXXXXX")
+  # dmesg is often root-only. An empty file is a valid snapshot.
+  dmesg -T 2>/dev/null | grep -Ei 'out of memory|killed process|oom-kill|oom_reaper' | tail -n 200 >"$tmp" || true
+  size=$(stat -c %s "$tmp" 2>/dev/null || echo 0)
+  if [[ "$size" -gt 65536 ]]; then
+    tail -c 65536 "$tmp" >"${tmp}.cut"
+    mv -f "${tmp}.cut" "$tmp"
+  fi
+  mv -f "$tmp" "$dest"
 }
 
 admin_dir() {
@@ -5199,6 +5225,7 @@ parse_opts() {
       --check) OPT_CHECK=1; shift ;;
       --prune) OPT_PRUNE=1; shift ;;
       --admin) OPT_ADMIN=1; shift ;;
+      --logreader) OPT_LOGREADER=1; shift ;;
       --minutes) OPT_MINUTES=$2; shift 2 ;;
       --cn) OPT_CN=$2; shift 2 ;;
       --extra) OPT_EXTRA=$2; shift 2 ;;

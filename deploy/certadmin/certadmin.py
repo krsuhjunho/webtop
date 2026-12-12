@@ -26,6 +26,12 @@ ADMIN_CNS = {
     for part in os.environ.get("ADMIN_CNS", "").split(",")
     if part.strip()
 }
+LOGREADER_CNS = {
+    part.strip()
+    for part in os.environ.get("LOGREADER_CNS", "").split(",")
+    if part.strip()
+}
+OU_LOGREADER = re.compile(r"(^|[,/])OU=logreader([,/]|$)")
 PROXY_SECRET = os.environ.get("CERTADMIN_PROXY_SECRET", "")
 ENROLL_TTL = int(os.environ.get("ENROLL_TTL_SECONDS", "600"))
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -554,6 +560,10 @@ class Handler(BaseHTTPRequestHandler):
         verify = self.headers.get("X-Client-Verify", "")
         dn = self.headers.get("X-Client-DN", "")
         cn = self.headers.get("X-Client-CN", "")
+        if OU_LOGREADER.search(dn or ""):
+            audit("deny", cn, "", "logreader", self.client_ip(), self.country(), cn)
+            self.reply(403, page("거부", "<p>로그 읽기 인증서는 관리 화면을 열 수 없습니다.</p>"))
+            return False
         allowed = verify == "SUCCESS" and ("OU=admin" in dn or cn in ADMIN_CNS)
         if not allowed:
             audit("deny", cn, "", "forbidden", self.client_ip(), self.country(), cn)
@@ -573,7 +583,48 @@ class Handler(BaseHTTPRequestHandler):
             for key, value in extra:
                 self.send_header(key, value)
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def api_error(self, status, message):
+        self.reply(status, json.dumps({"error": message}) + "\n", "application/json; charset=utf-8")
+
+    def client_role(self):
+        dn = self.headers.get("X-Client-DN", "") or ""
+        cn = self.headers.get("X-Client-CN", "") or ""
+        # OU=logreader wins so a combined name cannot open /admin/.
+        if OU_LOGREADER.search(dn) or cn in LOGREADER_CNS:
+            return "logreader"
+        if "OU=admin" in dn or cn in ADMIN_CNS:
+            return "admin"
+        return ""
+
+    def reader_ok(self):
+        got = self.headers.get("X-Certadmin-Auth", "")
+        if not PROXY_SECRET or not hmac.compare_digest(got, PROXY_SECRET):
+            self.api_error(403, "forbidden")
+            return False
+        verify = self.headers.get("X-Client-Verify", "")
+        if verify != "SUCCESS" or self.client_role() not in ("logreader", "admin"):
+            audit("deny", self.admin_cn(), "", "api-forbidden", self.client_ip(), self.country(), self.admin_cn())
+            self.api_error(403, "forbidden")
+            return False
+        return True
+
+    def serve_api(self, path):
+        if not self.reader_ok():
+            return
+        query = parse_qs(urlparse(self.path).query)
+        try:
+            if path == "/api/health":
+                body = json.dumps(dashboard.api_health(), ensure_ascii=False) + "\n"
+                content = "application/json; charset=utf-8"
+            else:
+                body, content = dashboard.api_logs(query)
+        except dashboard.ApiError as exc:
+            self.api_error(exc.status, exc.message)
+            return
+        self.reply(200, body, content)
 
     def form(self):
         length = int(self.headers.get("Content-Length", "0") or 0)
@@ -600,8 +651,14 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return hmac.compare_digest(presented, stored)
 
+    def do_HEAD(self):
+        self.do_GET()
+
     def do_GET(self):
         path = urlparse(self.path).path
+        if path in ("/api/health", "/api/logs"):
+            self.serve_api(path)
+            return
         if path == "/healthz":
             body = b"ok\n"
             self.send_response(200)
@@ -706,6 +763,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path in ("/api/health", "/api/logs"):
+            self.api_error(405, "method")
+            return
         form = self.form()
         if path == "/admin/issue":
             self.admin_issue(form)

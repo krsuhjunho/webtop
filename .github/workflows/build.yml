@@ -392,7 +392,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Image includes every imported module
-        run: bash tests/certadmin-image.sh
+        run: |
+          bash tests/certadmin-image.sh
+          bash tests/logreader-api.sh
 
   require-publish:
     name: require published manifest
