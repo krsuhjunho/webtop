@@ -115,6 +115,24 @@ printf '%s' "$secret" | grep -Eq '^[A-Za-z0-9]{16,128}$' || {
   echo "}"
 } > /etc/nginx/admin-cn.conf
 
+{
+  echo "map \$ssl_client_cn \$cn_is_logreader {"
+  echo "    default 0;"
+  oldifs=$IFS
+  IFS=', '
+  for raw in ${LOGREADER_CNS:-}; do
+    cn=$(printf '%s' "$raw" | tr -d ' ')
+    [ -n "$cn" ] || continue
+    printf '%s' "$cn" | grep -Eq '^[A-Za-z0-9._-]{1,64}$' || {
+      echo "LOGREADER_CNS has invalid name: ${cn}" >&2
+      exit 1
+    }
+    echo "    ${cn} 1;"
+  done
+  IFS=$oldifs
+  echo "}"
+} > /etc/nginx/logreader-cn.conf
+
 bytes=$(wc -c < "$DB" | tr -d ' ')
 echo "geoip fail-closed: allow=${countries} db=${DB} bytes=${bytes} http_port=${http_port:-disabled} upstream=${upstream} filebrowser=${filebrowser_upstream}" >&2
 echo "geoip: empty or unknown country is denied. A VPN location name can differ from this database." >&2

@@ -16,6 +16,7 @@ on:
       - scripts/nginx-publish-decide.sh
       - scripts/nginx-publish-manifest.sh
       - scripts/nginx-config-check.sh
+      - tests/logreader-nginx.sh
       - .github/workflows/nginx.yml
   pull_request:
     paths:
@@ -23,6 +24,7 @@ on:
       - scripts/nginx-publish-decide.sh
       - scripts/nginx-publish-manifest.sh
       - scripts/nginx-config-check.sh
+      - tests/logreader-nginx.sh
       - .github/workflows/nginx.yml
 
 permissions:
@@ -86,6 +88,7 @@ jobs:
           )
           "${build[@]}"
           scripts/nginx-config-check.sh webtop-nginx:measure
+          bash tests/logreader-nginx.sh webtop-nginx:measure
           packages=$(docker run --rm --entrypoint apk webtop-nginx:measure info -v | awk 'NF { print $1 }' | sort | paste -sd, -)
           [ -n "$packages" ]
           docker build --pull \

@@ -23,13 +23,15 @@ Commands:
                                nameConstraints. An existing CA is left as-is.
   server [--cn NAME] [--san LIST]
                                Issue the Nginx server certificate
-  client <name> [--admin] [--days N] [--keep]
+  client <name> [--admin|--logreader] [--days N] [--keep]
                                Issue a client cert. The private key is not kept.
                                Without --keep, the PKCS#12 is written to
                                $CLIENT_P12_OUT (required) and the password is
                                printed once. --keep stores clients/<name>.p12
                                mode 0600 and leaves that copy on the server.
-                               --admin sets OU=admin so Nginx allows /admin/
+                               --admin sets OU=admin so Nginx allows /admin/.
+                               --logreader sets OU=logreader and can only read
+                               /api/health and /api/logs. Not combinable.
   revoke <name>                Revoke a client cert and regenerate the CRL
   crl                          Regenerate the CRL from the CA database
 
@@ -41,6 +43,7 @@ Options:
                                P12_PASS so a random password is generated.
                                --p12-pass is visible in shell history.
   --admin                      Mark the client certificate OU=admin
+  --logreader                  Mark the client certificate OU=logreader
   --days N                     Certificate lifetime in days (default 825)
   --name-constraint NAME       Permitted DNS name or IP for a new CA.
                                Repeat the flag. DNS permits that name and its
@@ -354,17 +357,23 @@ cmd_client() {
   [ -n "$name" ] || { usage; exit 1; }
   shift || true
   admin=0
+  logreader=0
   keep=0
   days=$DAYS_CERT
   while [ $# -gt 0 ]; do
     case $1 in
       --p12-pass) P12_PASS=$2; shift 2 ;;
       --admin) admin=1; shift ;;
+      --logreader) logreader=1; shift ;;
       --keep) keep=1; shift ;;
       --days) days=$2; shift 2 ;;
       *) echo "unknown option: $1" >&2; usage; exit 1 ;;
     esac
   done
+  if [ "$admin" -eq 1 ] && [ "$logreader" -eq 1 ]; then
+    echo "--admin and --logreader are mutually exclusive" >&2
+    exit 1
+  fi
   valid_name "$name" || { echo "invalid client name: $name" >&2; exit 1; }
   printf '%s' "$days" | grep -Eq '^[0-9]+$' || { echo "invalid days" >&2; exit 1; }
   ensure_layout
@@ -383,7 +392,9 @@ basicConstraints = CA:FALSE
 keyUsage = critical, digitalSignature, keyEncipherment
 extendedKeyUsage = clientAuth
 EOF
-  if [ "$admin" -eq 1 ]; then
+  if [ "$logreader" -eq 1 ]; then
+    subject="/CN=${name}/OU=logreader/O=Webtop"
+  elif [ "$admin" -eq 1 ]; then
     subject="/CN=${name}/OU=admin/O=Webtop"
   else
     subject="/CN=${name}/O=Webtop"

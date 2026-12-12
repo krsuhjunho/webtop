@@ -26,6 +26,12 @@ ADMIN_CNS = {
     for part in os.environ.get("ADMIN_CNS", "").split(",")
     if part.strip()
 }
+LOGREADER_CNS = {
+    part.strip()
+    for part in os.environ.get("LOGREADER_CNS", "").split(",")
+    if part.strip()
+}
+OU_LOGREADER = re.compile(r"(^|[,/])OU=logreader([,/]|$)")
 PROXY_SECRET = os.environ.get("CERTADMIN_PROXY_SECRET", "")
 ENROLL_TTL = int(os.environ.get("ENROLL_TTL_SECONDS", "600"))
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -168,21 +174,34 @@ def ca_ready():
     )
 
 
-def issue_cert(name, days, password, admin):
+def normalize_role(role):
+    if role is True or role == "admin":
+        return "admin"
+    if role is False or role in ("", "user", None):
+        return "user"
+    if role == "logreader":
+        return "logreader"
+    raise ValueError("bad role")
+
+
+def issue_cert(name, days, password, role="user"):
     if not NAME_RE.match(name):
         raise ValueError("bad name")
     if not 1 <= days <= 825:
         raise ValueError("bad days")
     if len(password) < 8:
         raise ValueError("bad password")
+    role = normalize_role(role)
     crt = os.path.join(CERT_DIR, "clients", f"{name}.crt")
     key = os.path.join(CERT_DIR, "clients", f"{name}.key")
     csr = os.path.join(CERT_DIR, "clients", f"{name}.csr")
     if os.path.exists(crt):
         raise ValueError("exists")
     subject = f"/CN={name}/O=Webtop"
-    if admin:
+    if role == "admin":
         subject = f"/CN={name}/OU=admin/O=Webtop"
+    elif role == "logreader":
+        subject = f"/CN={name}/OU=logreader/O=Webtop"
     ext = os.path.join(CERT_DIR, f".{name}.ext")
     signed = False
     with open(ext, "w", encoding="utf-8") as handle:
@@ -292,6 +311,13 @@ def read_index():
                     "subject": subject,
                     "cn": cn,
                     "admin": "OU=admin" in subject,
+                    "role": (
+                        "logreader"
+                        if "OU=logreader" in subject
+                        else "admin"
+                        if "OU=admin" in subject
+                        else "user"
+                    ),
                 }
             )
     return rows
@@ -383,7 +409,8 @@ def token_hash(token):
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def create_token(name, ttl):
+def create_token(name, ttl, role="user"):
+    role = normalize_role(role)
     raw = secrets.token_urlsafe(32)
     digest = token_hash(raw)
     data = load_tokens()
@@ -392,6 +419,7 @@ def create_token(name, ttl):
         "expires": now() + ttl,
         "used": False,
         "name": name,
+        "role": role,
     }
     save_tokens(data)
     return raw
@@ -554,6 +582,10 @@ class Handler(BaseHTTPRequestHandler):
         verify = self.headers.get("X-Client-Verify", "")
         dn = self.headers.get("X-Client-DN", "")
         cn = self.headers.get("X-Client-CN", "")
+        if OU_LOGREADER.search(dn or ""):
+            audit("deny", cn, "", "logreader", self.client_ip(), self.country(), cn)
+            self.reply(403, page("거부", "<p>로그 읽기 인증서는 관리 화면을 열 수 없습니다.</p>"))
+            return False
         allowed = verify == "SUCCESS" and ("OU=admin" in dn or cn in ADMIN_CNS)
         if not allowed:
             audit("deny", cn, "", "forbidden", self.client_ip(), self.country(), cn)
@@ -573,7 +605,48 @@ class Handler(BaseHTTPRequestHandler):
             for key, value in extra:
                 self.send_header(key, value)
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def api_error(self, status, message):
+        self.reply(status, json.dumps({"error": message}) + "\n", "application/json; charset=utf-8")
+
+    def client_role(self):
+        dn = self.headers.get("X-Client-DN", "") or ""
+        cn = self.headers.get("X-Client-CN", "") or ""
+        # OU=logreader wins so a combined name cannot open /admin/.
+        if OU_LOGREADER.search(dn) or cn in LOGREADER_CNS:
+            return "logreader"
+        if "OU=admin" in dn or cn in ADMIN_CNS:
+            return "admin"
+        return ""
+
+    def reader_ok(self):
+        got = self.headers.get("X-Certadmin-Auth", "")
+        if not PROXY_SECRET or not hmac.compare_digest(got, PROXY_SECRET):
+            self.api_error(403, "forbidden")
+            return False
+        verify = self.headers.get("X-Client-Verify", "")
+        if verify != "SUCCESS" or self.client_role() not in ("logreader", "admin"):
+            audit("deny", self.admin_cn(), "", "api-forbidden", self.client_ip(), self.country(), self.admin_cn())
+            self.api_error(403, "forbidden")
+            return False
+        return True
+
+    def serve_api(self, path):
+        if not self.reader_ok():
+            return
+        query = parse_qs(urlparse(self.path).query)
+        try:
+            if path == "/api/health":
+                body = json.dumps(dashboard.api_health(), ensure_ascii=False) + "\n"
+                content = "application/json; charset=utf-8"
+            else:
+                body, content = dashboard.api_logs(query)
+        except dashboard.ApiError as exc:
+            self.api_error(exc.status, exc.message)
+            return
+        self.reply(200, body, content)
 
     def form(self):
         length = int(self.headers.get("Content-Length", "0") or 0)
@@ -600,8 +673,14 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return hmac.compare_digest(presented, stored)
 
+    def do_HEAD(self):
+        self.do_GET()
+
     def do_GET(self):
         path = urlparse(self.path).path
+        if path in ("/api/health", "/api/logs"):
+            self.serve_api(path)
+            return
         if path == "/healthz":
             body = b"ok\n"
             self.send_response(200)
@@ -706,6 +785,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path in ("/api/health", "/api/logs"):
+            self.api_error(405, "method")
+            return
         form = self.form()
         if path == "/admin/issue":
             self.admin_issue(form)
@@ -754,28 +836,37 @@ class Handler(BaseHTTPRequestHandler):
                     esc(row["serial"]),
                     esc(row["expiry"]),
                     esc(label),
-                    "예" if row["admin"] else "",
+                    {"admin": "관리자", "logreader": "로그 읽기"}.get(row.get("role"), "일반"),
                 )
             )
+        role_select = (
+            "<select name='role'>"
+            "<option value='user'>일반</option>"
+            "<option value='admin'>관리자</option>"
+            "<option value='logreader'>로그 읽기</option>"
+            "</select>"
+        )
         body = (
             ca_block("/admin/ca")
             + install_block(self.headers.get("User-Agent", ""))
-            + "<table border='1'><tr><th>CN</th><th>시리얼</th><th>만료</th><th>상태</th><th>관리자</th></tr>"
+            + "<table border='1'><tr><th>CN</th><th>시리얼</th><th>만료</th><th>상태</th><th>역할</th></tr>"
             + "".join(rows)
             + "</table>"
             + "<h2>발급</h2><form method='post' action='/admin/issue'>"
             + f"<input type='hidden' name='csrf' value='{esc(token)}'>"
             + "이름 <input name='name'> 일수 <input name='days' value='30'> "
-            + "비밀번호(비우면 생성) <input name='password' type='password'>"
+            + "비밀번호(비우면 생성) <input name='password' type='password'> "
+            + f"역할 {role_select}"
             + "<button>발급</button></form>"
             + "<h2>폐기</h2><form method='post' action='/admin/revoke'>"
             + f"<input type='hidden' name='csrf' value='{esc(token)}'>"
             + "이름 <input name='name'><button>폐기</button></form>"
             + "<h2>등록 링크</h2><form method='post' action='/admin/enroll'>"
             + f"<input type='hidden' name='csrf' value='{esc(token)}'>"
-            + "이름(선택) <input name='name'> 분 <input name='minutes' value='{}'>".format(
+            + "이름(선택) <input name='name'> 분 <input name='minutes' value='{}'> ".format(
                 default_ttl_seconds() // 60
             )
+            + f"역할 {role_select}"
             + "<button>링크 만들기</button></form>"
         )
         self.reply(
@@ -847,11 +938,14 @@ class Handler(BaseHTTPRequestHandler):
         if typed and len(typed) < 8:
             self.reply(400, page("실패", "<p>비밀번호는 8자 이상이어야 합니다.</p>"))
             return
-        admin = form.get("admin", "") == "1"
+        role = form.get("role", "") or ("admin" if form.get("admin", "") == "1" else "user")
+        if role not in ("user", "admin", "logreader"):
+            self.reply(400, page("실패", "<p>역할이 올바르지 않습니다.</p>"))
+            return
         try:
             with FileLock():
                 ensure_layout()
-                p12, serial = issue_cert(name, days, password, admin)
+                p12, serial = issue_cert(name, days, password, role)
         except Exception:
             audit("issue", name, "", "error", self.client_ip(), self.country(), self.admin_cn())
             self.reply(400, page("실패", "<p>발급하지 못했습니다. 이름과 일수를 확인하세요.</p>"))
@@ -901,8 +995,12 @@ class Handler(BaseHTTPRequestHandler):
                 ttl = clamp_ttl_seconds(int(raw_minutes) * 60)
             except ValueError:
                 ttl = default_ttl_seconds()
+        role = form.get("role", "") or "user"
+        if role not in ("user", "admin", "logreader"):
+            self.reply(400, page("실패", "<p>역할이 올바르지 않습니다.</p>"))
+            return
         with FileLock():
-            raw = create_token(name, ttl)
+            raw = create_token(name, ttl, role)
         url = f"{public_base()}/enroll/{raw}"
         audit("enroll_create", name, "", "ok", self.client_ip(), self.country(), self.admin_cn())
         self.reply(200, page("등록 링크", f"<p>한 번만 유효합니다.</p><p><code>{esc(url)}</code></p>"))
@@ -993,7 +1091,7 @@ class Handler(BaseHTTPRequestHandler):
             password = secrets.token_urlsafe(12)
             try:
                 ensure_layout()
-                p12, serial = issue_cert(name, 30, password, False)
+                p12, serial = issue_cert(name, 30, password, rec.get("role") or "user")
             except Exception:
                 audit("enroll_use", name, "", "error", ip, self.country(), "-")
                 self.reply(400, page("실패", "<p>인증서를 만들지 못했습니다.</p>"))

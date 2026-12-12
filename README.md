@@ -299,6 +299,17 @@ mTLS 만으로 열고 싶으면 `FILEBROWSER_NOAUTH=true` 로 둔 뒤 `./webtop.
 
 영상과 소리의 기본 프로그램은 두 변형 모두 VLC 입니다. `/etc/xdg/mimeapps.list` 와 `/usr/share/applications/mimeapps.list` 에 두고, 컨테이너가 시작할 때마다 `/config/.config/mimeapps.list` 의 영상/소리 항목만 `vlc.desktop` 으로 고칩니다. 다른 타입과 사용자가 적어 둔 나머지 연결은 그대로입니다. `kde-mimeapps.list` 가 있으면 같은 항목만 고칩니다.
 
+`https://호스트/api/health` 와 `https://호스트/api/logs` 는 읽기 전용입니다. `OU=logreader` 또는 `OU=admin`, 혹은 `LOGREADER_CNS` / `ADMIN_CNS` 에 있는 CN 만 GET/HEAD 할 수 있습니다. 로그 읽기 인증서는 `/`, `/websockify`, `/admin/`, `/fi/`, `/enroll/` 에서 403 입니다. KR/JP 밖에서는 이 API 만 열리고, 인증서가 없거나 폐기되면 TLS 에서 거절됩니다. `./webtop.sh client 이름 --logreader` 로 발급하고, `./webtop.sh revoke 이름` 으로 폐기합니다. `--admin` 과 같이 쓸 수 없습니다. `/admin/certs` 의 발급과 등록 링크에서도 역할을 고릅니다. 등록 링크와 `/admin/dl/` 한 번 받기는 나라 제한 밖에서도 열립니다. 토큰은 한 번만 쓰고, 짧은 시간만 살며, 등록은 CSRF 와 횟수 제한을 그대로 둡니다. 관리 화면은 관리자 인증서가 있어야 합니다.
+
+```bash
+curl --cert-type P12 --cert debug.p12:'비밀번호' --cacert deploy/certs/ca/ca.crt \
+  https://호스트/api/health
+curl --cert-type P12 --cert debug.p12:'비밀번호' --cacert deploy/certs/ca/ca.crt \
+  'https://호스트/api/logs?source=nginx&lines=200&since=1h&format=json'
+```
+
+`source` 는 `webtop`, `nginx`, `access`, `error`, `health`, `update`, `certadmin`, `oom` 만 됩니다. `lines` 는 기본 200, 최대 2000 입니다. certadmin 은 도커 소켓 없이 호스트가 써 둔 파일만 읽습니다.
+
 `https://호스트/admin/` 은 클라이언트 인증서에 `OU=admin` 이 있거나 CN 이 `ADMIN_CNS` 에 있을 때만 열립니다. 메뉴의 관리자 인증서 발급 또는 `./webtop.sh client 이름 --admin` 으로 만듭니다. 그 페이지에서 인증서 목록, 발급, 폐기, 일회용 등록 링크를 처리합니다. 폐기하면 CRL 을 다시 쓰고 Nginx 가 잠시 후 다시 읽어 폐기된 인증서를 거부합니다. CA 개인키는 certadmin 컨테이너만 마운트합니다.
 
 `/enroll/<토큰>` 은 클라이언트 인증서 없이 열리지만, 국가 제한은 그대로입니다. 첫 방문은 토큰을 `HttpOnly; Secure; SameSite=Strict` 쿠키로 옮기고 `/enroll/` 로 보냅니다. 토큰은 256비트 난수이고 해시만 저장됩니다. 기간을 생략하면 `ENROLL_TTL_SECONDS`(기본 600초, 10분)를 쓰고, 1분에서 1440분 사이로 맞춥니다. `./webtop.sh enroll --name phone --minutes 10` 처럼 분을 줄 수도 있습니다. PKCS#12 는 한 번만 발급되고 내려받는 즉시 메모리에서 지워집니다. 개인키 파일은 서버에 남기지 않습니다. 인증서 본문은 폐기를 위해 남습니다. 루트 CA 는 링크가 만료되기 전까지 같은 쿠키로 받을 수 있습니다. 페이지에 SHA-256 과 SHA-1 지문, 그리고 Windows, macOS, iOS, Android, Linux 설치 순서가 나옵니다. 자세한 절차는 [인증서 설치](docs/cert-install.md) 에 있습니다. 발급, 폐기, 등록은 `deploy/logs/certadmin.log` 에 관리자 CN, IP, 국가가 남고 비밀번호와 토큰은 남지 않습니다. Nginx 접속 로그의 `/enroll/` 과 일회용 다운로드 주소도 토큰 없이 기록합니다. 예전 `access.log` 에 토큰이 남아 있으면 그 파일을 지우고, `deploy/certs/clients/*.key` 와 `--keep` 없이 만들어 둔 `.p12` 도 기기로 옮긴 뒤 삭제하세요. 이 변경이 들어간 뒤 `self-update` 는 nginx 와 certadmin 을 다시 만듭니다.
