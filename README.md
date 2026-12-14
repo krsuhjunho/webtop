@@ -308,7 +308,7 @@ curl --cert-type P12 --cert debug.p12:'비밀번호' --cacert deploy/certs/ca/ca
   'https://호스트/api/logs?source=nginx&lines=200&since=1h&format=json'
 ```
 
-`source` 는 `webtop`, `nginx`, `access`, `error`, `health`, `update`, `certadmin`, `oom` 만 됩니다. `lines` 는 기본 200, 최대 2000 입니다. certadmin 은 도커 소켓 없이 호스트가 써 둔 파일만 읽습니다.
+`source` 는 `webtop`, `nginx`, `access`, `error`, `stream`, `health`, `update`, `certadmin`, `oom` 만 됩니다. `stream` 은 TLS 이전 연결입니다. `bytes` 는 클라이언트로 보낸 양, `bytes_received` 는 클라이언트에게 받은 양, `upstream` 과 `upstream_bytes_*`, `upstream_connect` 로 어느 쪽이 끊었는지 봅니다. `lines` 는 기본 200, 최대 2000 입니다. certadmin 은 도커 소켓 없이 호스트가 써 둔 파일만 읽습니다.
 
 `https://호스트/admin/` 은 클라이언트 인증서에 `OU=admin` 이 있거나 CN 이 `ADMIN_CNS` 에 있을 때만 열립니다. 메뉴의 관리자 인증서 발급 또는 `./webtop.sh client 이름 --admin` 으로 만듭니다. 그 페이지에서 인증서 목록, 발급, 폐기, 일회용 등록 링크를 처리합니다. 폐기하면 CRL 을 다시 쓰고 Nginx 가 잠시 후 다시 읽어 폐기된 인증서를 거부합니다. CA 개인키는 certadmin 컨테이너만 마운트합니다.
 

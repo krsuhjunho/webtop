@@ -1039,6 +1039,7 @@ API_SOURCES = {
     "nginx": ("admin", os.path.join("containers", "webtop-nginx.log")),
     "access": ("logs", "access.log"),
     "error": ("logs", "error.log"),
+    "stream": ("logs", "stream.log"),
     "health": ("logs", "health.log"),
     "update": ("logs", "update.log"),
     "certadmin": ("logs", "certadmin.log"),

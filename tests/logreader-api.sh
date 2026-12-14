@@ -101,7 +101,14 @@ payload = json.loads(body)
 assert payload["status"]["disk_free_pct"] == 40
 assert payload["status"]["containers"][0]["oom"] is False
 assert "oom" in payload["sources"]
+assert "stream" in payload["sources"]
 assert "webtop" in payload["sources"]
+with open(os.path.join(tmp, "logs", "stream.log"), "w", encoding="utf-8") as handle:
+    handle.write(fresh + " client=203.0.113.9 status=200 bytes=10 bytes_received=4 session=117.0 upstream=127.0.0.1:8443\n")
+status_code, _headers, body = call("/api/logs?source=stream&lines=5", base)
+assert status_code == 200, body
+assert "session=117.0" in body.decode()
+assert "203.0.113.9" not in body.decode()
 
 status_code, headers, body = call("/api/health", base, method="HEAD")
 assert status_code == 200, body
