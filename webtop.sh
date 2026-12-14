@@ -3059,10 +3059,63 @@ nginx_build_local() {
 }
 
 nginx_use_local_build() {
+  [[ "${COMPOSE_NGINX_LOCAL:-}" == "1" ]] && return 0
   nginx_build_local && return 0
   have docker || return 1
   docker image inspect "$(nginx_image_ref)" >/dev/null 2>&1 && return 1
   return 0
+}
+
+nginx_tree() {
+  git -C "$ROOT" rev-parse "HEAD:deploy/nginx" 2>/dev/null || true
+}
+
+nginx_image_source() {
+  local value
+  value=$(docker image inspect "$(nginx_image_ref)" --format '{{index .Config.Labels "io.webtop.nginx.source"}}' 2>/dev/null || true)
+  case "$value" in
+    ""|"<no value>"|unknown|dev) printf '' ;;
+    *) printf '%s' "$value" ;;
+  esac
+}
+
+# The published tag records the deploy/nginx tree it was built from.
+# A matching local checkout can use that image. Anything else is not this commit.
+nginx_tree_published() {
+  local want have
+  want=$(nginx_tree)
+  [[ -n "$want" ]] || return 0
+  have=$(nginx_image_source)
+  [[ -n "$have" && "$have" == "$want" ]]
+}
+
+# CI publishes :nginx after the main push. If that tag is still the previous
+# tree, build deploy/nginx here instead of recreating the container on the old image.
+nginx_align_image() {
+  local want i tries sleep_s
+  [[ "${COMPOSE_NGINX_LOCAL:-}" == "1" ]] && return 0
+  nginx_build_local && return 0
+  want=$(nginx_tree)
+  [[ -n "$want" ]] || return 0
+  tries=${WEBTOP_NGINX_PUBLISH_TRIES:-6}
+  sleep_s=${WEBTOP_NGINX_PUBLISH_SLEEP:-15}
+  [[ "$tries" =~ ^[0-9]+$ ]] || tries=6
+  [[ "$sleep_s" =~ ^[0-9]+$ ]] || sleep_s=15
+  for ((i=1; i<=tries; i++)); do
+    if nginx_tree_published; then
+      return 0
+    fi
+    if [[ "$i" -eq 1 ]]; then
+      info "nginx 이미지가 저장소의 deploy/nginx 와 다릅니다. 게시를 잠시 기다립니다."
+    fi
+    [[ "$sleep_s" -gt 0 ]] && sleep "$sleep_s"
+    compose pull nginx || true
+  done
+  if nginx_tree_published; then
+    return 0
+  fi
+  warn "게시한 nginx 이미지가 이 저장소의 deploy/nginx 가 아닙니다. 이 서버에서 만듭니다."
+  COMPOSE_NGINX_LOCAL=1
 }
 
 nginx_remote_release() {
@@ -3258,6 +3311,12 @@ rebuild_pulled_services() {
     return 0
   fi
   note_update "다시 만듭니다: ${svcs[*]}"
+  local svc
+  for svc in "${svcs[@]}"; do
+    if [[ "$svc" == "nginx" ]]; then
+      nginx_align_image || true
+    fi
+  done
   compose up -d --build --no-deps "${svcs[@]}"
 }
 
@@ -4668,12 +4727,18 @@ cmd_update() {
   require_env_file || return 1
   offer_fix_root_ids || return 1
   cmd_check_update image
-  local rc=$?
-  if [[ "$rc" -eq 0 ]]; then
+  local rc=$? nginx_stale=0
+  if ! nginx_build_local && ! nginx_tree_published; then
+    nginx_stale=1
+  fi
+  if [[ "$rc" -eq 0 && "$nginx_stale" -eq 0 ]]; then
     return 0
   fi
-  if [[ "$rc" -ne 10 ]]; then
+  if [[ "$rc" -ne 0 && "$rc" -ne 10 ]]; then
     return "$rc"
+  fi
+  if [[ "$nginx_stale" -eq 1 && "$rc" -eq 0 ]]; then
+    info "저장소의 deploy/nginx 가 실행 중인 nginx 이미지보다 새롭습니다."
   fi
   if [[ "$NONINTERACTIVE" -eq 1 && "$OPT_YES" -ne 1 ]]; then
     err "적용하려면 --yes 를 붙이세요."
@@ -4684,6 +4749,7 @@ cmd_update() {
     [[ "$answer" == "y" || "$answer" == "Y" ]] || { info "취소했습니다."; return 0; }
   fi
   compose pull || warn "일부 이미지를 받지 못했습니다. 있는 이미지로 계속합니다."
+  nginx_align_image || true
   compose up -d --build
   maybe_prune_after_update
   show_access_url
